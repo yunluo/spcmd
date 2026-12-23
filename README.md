@@ -4,7 +4,7 @@ SPCMD是一个功能强大的Windows系统命令行工具，提供了多种系�
 
 ## 版本
 
-**当前版本: 7.8.1.0**
+**当前版本: 7.9.0.0**
 
 ## 功能特性
 
@@ -607,6 +607,20 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ## 更新日志
+
+### v7.9.0.0 (2026-12-24)
+- **新功能**
+  - 新增 `kill_restart` 命令：外部更新切换重启（替代 utils 的 update_updater.vbs 流程）——等待旧进程退出（超时 `TerminateProcess` 强杀，映像路径校验防 PID 复用误杀）→ `app` 目录改名让位 → 暂存目录顶上（失败自动回滚）→ `CreateProcessW` 拉起新进程 → 清理 `app.old_*` 与 `--tmp-dir`
+  - 显式全参数：`--pid`、`--path`、`--app-dir`、`--staging-dir` 必需；可选 `--tmp-dir`、`--workdir`、`--log`、`--wait-timeout`（默认30，范围1-3600）、`--no-restart`
+  - 分级退出码：0 成功 / 1 参数路径校验失败 / 2 旧进程处理失败 / 3 旧 app 改名失败 / 4 暂存顶上失败（已尝试回滚）/ 5 新进程启动失败（不回滚）
+  - UTF-8 追加日志：`--log` 自动创建父目录，校验失败、告警与全过程日志均写入
+- **安全加固**
+  - 路径统一规范化（去尾随分隔符、相对路径、`\\?\` 前缀、展开 8.3 短名），拒绝 `\\.\`、`\??\`、`\\?\Volume{...}` 等设备命名空间与未识别参数
+  - 防误删校验：app/staging/tmp/exe/workdir/log 的盘根与重叠检查、同卷检查、`--tmp-dir` 包含 staging 时仅允许直接父目录；递归清理不跟随 junction/符号链接，并保留真实失败错误码
+  - 同一 app 目录使用命名互斥量防并发；`--pid` 不得为自身
+- **构建与文档**
+  - 32/64 位构建命令追加 `-lpsapi`（XP 回退 `GetModuleFileNameExW`）
+  - README 新增 `kill_restart` 详细文档；test.bat 增加 `kill_restart --h` 用例
 
 ### v7.8.1.0 (2026-10-18)
 - **Bug修复**
