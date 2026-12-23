@@ -23,6 +23,7 @@ SPCMD是一个功能强大的Windows系统命令行工具，提供了多种系�
 | `process` | 视 <code>--action</code> 而定（<code>run</code> 需 <code>--exec</code>; <code>check</code>/<code>kill</code> 可用 <code>--name</code> 或 <code>--pid</code>；<code>check</code> 额外支持 <code>--keyword</code>） | <code>--action=run&#124;check&#124;kill</code>, <code>--exec</code>, <code>--name</code>, <code>--keyword</code>, <code>--pid</code>, <code>--workdir</code> | `check` 找到返回退出码 0，未找到返回 1；`--keyword` 仅用于 check，不支持 kill |
 | `task` | <code>--name</code>, <code>--exec</code>（创建） | <code>--trigger=daily&#124;weekly&#124;monthly</code>, <code>--starttime=HH:MM</code>, <code>--startdate=YYYY-MM-DD</code>, <code>--remove</code> | `--remove` 删除任务 |
 | `restart` | <code>--path</code> | <code>--workdir</code> | 重启指定进程 |
+| `kill_restart` | <code>--pid</code>, <code>--path</code>, <code>--app-dir</code>, <code>--staging-dir</code> | <code>--tmp-dir</code>, <code>--workdir</code>, <code>--log</code>, <code>--wait-timeout</code>, <code>--no-restart</code> | 等旧进程退出(超时强杀)→切换 app 目录→启动新进程→清理；退出码区分阶段 |
 | `notify` | <code>--title</code>, <code>--message</code> | <code>--icon=info&#124;warning&#124;error</code>, <code>--timeout=1-60</code> | 系统通知 |
 | `config` | <code>--file</code> | <code>--action=get&#124;set&#124;del</code>, <code>--section</code>, <code>--key</code>, <code>--value</code> | 示例：`spcmd config --file=app.ini --action=set --section=User --key=Name --value=Alice` |
 | `tray` / `floating` | 无（默认监控 python.exe） | <code>--process</code>, <code>--title</code>, <code>--icon</code>, <code>--path</code>, <code>--menu="name,command"</code> | `--menu` 可重复；若提供 <code>--path</code> 则从路径提取图标/名称 |
@@ -248,6 +249,67 @@ spcmd restart --path=process_path [--workdir=working_directory]
 spcmd restart --path="C:\Windows\notepad.exe"
 spcmd restart --path="C:\Program Files\MyApp\myapp.exe"
 spcmd restart --path="C:\MyApp\myapp.exe" --workdir="C:\MyApp"
+```
+
+#### 更新切换重启（kill_restart）
+
+用于 pyd 编译部署后的外部更新：由独立进程等待旧进程退出，完成 `app` 目录切换后再拉起新进程。
+
+```bash
+spcmd kill_restart --pid=<pid> --path=<exe_path> --app-dir=<dir> --staging-dir=<dir>
+                   [--tmp-dir=<dir>] [--workdir=<dir>] [--log=<file>]
+                   [--wait-timeout=<seconds>] [--no-restart]
+```
+
+参数说明:
+- `--pid` - 旧进程 PID（必需，正整数）
+- `--path` - 新进程可执行文件路径（必需，文件必须存在）
+- `--app-dir` - 当前 `app` 目录（必需；不存在时直接把暂存目录顶上）
+- `--staging-dir` - 暂存的新版本 `app` 目录（必需，必须存在且为目录）
+- `--tmp-dir` - 切换成功后要清理的临时目录（可选；不能是盘根，不能包含 `app-dir`/`--path`，也不能位于 `app-dir`/`staging-dir` 内；须与 `app-dir` 同卷；若包含 `staging-dir` 则必须恰好是其直接父目录）
+- `--workdir` - 新进程工作目录（可选；默认取 `--path` 所在目录；不得位于 `app-dir`/`staging-dir`/`tmp-dir` 内）
+- `--log` - 日志文件路径（可选，UTF-8 追加，自动创建父目录；不传只输出到 stdout）
+- `--wait-timeout` - 等待旧进程退出的秒数（默认 30，范围 1-3600，非法值告警后按 30）
+- `--no-restart` - 只切换目录不启动新进程
+- 未识别的参数会直接报错退出（退出码 1），避免拼写错误被静默忽略
+
+参数安全校验（任一不通过 → 退出码 1；指定 `--log` 时错误同时写入日志）:
+- 路径统一规范化为绝对路径（去尾随 `\`、展开相对路径、去 `\\?\` 前缀、展开 8.3 短名）
+- 拒绝设备命名空间路径（`\\.\`、`\??\`、`\\?\Volume{...}` 等），避免绕过路径重叠比较
+- `app-dir` 不得是盘根/UNC 共享根，且不得与 `--path`/`--staging-dir` 重叠
+- `staging-dir` 与 `app-dir` 必须在同一卷；`--tmp-dir` 也须与 `app-dir` 同卷
+- `--pid` 不得等于自身 PID
+- 同一 `app-dir` 同时只允许一个 `kill_restart` 运行（按目录名 hash 的命名互斥量）
+- 清理目录时递归删除**不跟随** junction/符号链接（只删链接本身，不会越界删除目标内容）
+
+执行流程:
+1. 校验参数；`--path` 文件不存在或不可访问、`--staging-dir` 缺失、`--app-dir` 存在但不是目录 → 退出码 1
+2. 处理旧进程：
+   - PID 不存在或已退出 → 视为旧进程已退出，继续
+   - 映像路径与 `--path` 规范化后不一致（PID 被复用）→ 不杀该进程，视为旧进程已退出，继续
+   - 取不到映像路径（无法校验）→ 中止，退出码 2
+   - 每 500ms 等待，超时后用 `TerminateProcess` 强杀，再等 3 秒确认；仍存活 → 退出码 2
+3. 目录切换：`app-dir` 改名为 `app.old_<时间戳>` → `staging-dir` 改名为 `app-dir`；
+   顶上失败自动回滚旧目录；`app-dir` 不存在时直接顶上
+4. 启动新进程（`CreateProcessW`，无参数，工作目录 `--workdir` 或 exe 所在目录）；
+   启动失败不回滚目录（保留新版本和 `app.old` 供人工恢复），退出码 5
+5. 启动新进程后延迟 1 秒清理 `app.old_*` 与 `--tmp-dir`；清理失败只写日志不影响退出码
+
+退出码:
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 参数/路径校验失败 |
+| 2 | 旧进程处理失败（无法校验/强杀后仍存活） |
+| 3 | 旧 app 目录改名失败 |
+| 4 | 暂存目录顶上失败（已尝试回滚） |
+| 5 | 新进程启动失败（目录已切换，不回滚） |
+
+适用场景（由调用方以 `DETACHED_PROCESS` 启动，避免调用方进程与 spcmd 互相等待）:
+
+```bash
+spcmd kill_restart --pid=1234 --path="C:\App\blank_gui.exe" --app-dir="C:\App\app" --staging-dir="C:\App\bak\tmp\app" --tmp-dir="C:\App\bak\tmp" --log="C:\App\bak\update.log"
 ```
 
 #### 系统通知

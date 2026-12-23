@@ -45,6 +45,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <errno.h>
 #include <time.h>
 #include <tlhelp32.h>
@@ -132,6 +133,7 @@ void cmd_infoboxtop(int argc, char *argv[]);
 void cmd_qboxtop(int argc, char *argv[]);
 void cmd_task(int argc, char *argv[]);
 void cmd_restart(int argc, char *argv[]);
+int cmd_kill_restart(int argc, char *argv[]);
 void cmd_window(int argc, char *argv[]);
 void cmd_notify(int argc, char *argv[]);
 void cmd_config(int argc, char *argv[]);
@@ -194,6 +196,7 @@ Command command_table[] = {
     {"window", {.handler = cmd_window}, 0},
     {"task", {.handler = cmd_task}, 0},
     {"restart", {.handler = cmd_restart}, 0},
+    {"kill_restart", {.handler_ret = cmd_kill_restart}, 1},
     {"notify", {.handler = cmd_notify}, 0},
     {"config", {.handler = cmd_config}, 0},
     {"process", {.handler_ret = cmd_process}, 1},
@@ -1659,6 +1662,1293 @@ void cmd_restart(int argc, char *argv[]) {
     printf("Failed to start process: %s\n", processPath);
     printf("Error code: %lu\n", GetLastError());
   }
+}
+
+//==============================================================================
+// kill_restart: 等旧进程退出 -> 切换 app 目录 -> 启动新进程 -> 清理
+// 用于 pyd 编译部署后的外部更新切换（替代 utils 的 update_updater.vbs）
+//==============================================================================
+#define KR_MAX_PATH 1024
+
+typedef struct {
+  DWORD pid;
+  char exe_path_utf8[KR_MAX_PATH];
+  char app_dir_utf8[KR_MAX_PATH];
+  char staging_dir_utf8[KR_MAX_PATH];
+  char tmp_dir_utf8[KR_MAX_PATH];
+  char work_dir_utf8[KR_MAX_PATH];
+  wchar_t exe_path[KR_MAX_PATH];
+  wchar_t app_dir[KR_MAX_PATH];
+  wchar_t staging_dir[KR_MAX_PATH];
+  wchar_t tmp_dir[KR_MAX_PATH];
+  wchar_t work_dir[KR_MAX_PATH];
+  BOOL has_tmp_dir;
+  BOOL has_work_dir;
+  int wait_timeout;
+  BOOL no_restart;
+} KillRestartParams;
+
+// 获取进程映像路径：Vista+ 优先 QueryFullProcessImageNameW(跨 WOW64 也可靠)，
+// 失败/XP 回退 GetModuleFileNameExW(psapi)
+typedef BOOL(WINAPI *KrQueryFullProcessImageNameW)(HANDLE, DWORD, LPWSTR,
+                                                   PDWORD);
+static BOOL kr_get_process_image_path(HANDLE hProc, WCHAR *buf,
+                                      DWORD buf_count) {
+  HMODULE hKernel;
+  if (!hProc || !buf || buf_count == 0) {
+    return FALSE;
+  }
+  hKernel = GetModuleHandleW(L"kernel32.dll");
+  if (hKernel) {
+    KrQueryFullProcessImageNameW pQuery =
+        (KrQueryFullProcessImageNameW)GetProcAddress(
+            hKernel, "QueryFullProcessImageNameW");
+    if (pQuery) {
+      DWORD sz = buf_count;
+      if (pQuery(hProc, 0, buf, &sz) && sz > 0 && sz < buf_count) {
+        buf[sz] = L'\0';
+        return TRUE;
+      }
+    }
+  }
+  DWORD len = GetModuleFileNameExW(hProc, NULL, buf, buf_count);
+  if (len > 0 && len < buf_count) {
+    buf[len] = L'\0';
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOL kr_utf8_to_wide(const char *src, wchar_t *dst, int dst_count) {
+  if (!src || !dst || dst_count <= 0) {
+    return FALSE;
+  }
+  return MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, dst_count) > 0;
+}
+
+static char *kr_wide_to_utf8(const wchar_t *src) {
+  if (!src) {
+    return NULL;
+  }
+  int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
+  if (n <= 0) {
+    return NULL;
+  }
+  char *out = (char *)malloc((size_t)n);
+  if (!out) {
+    return NULL;
+  }
+  WideCharToMultiByte(CP_UTF8, 0, src, -1, out, n, NULL, NULL);
+  return out;
+}
+
+static BOOL kr_copy_arg(char *dst, size_t dst_size, const char *val) {
+  if (!dst || dst_size == 0 || !val) {
+    return FALSE;
+  }
+  size_t len = strlen(val);
+  if (len >= dst_size) {
+    return FALSE;
+  }
+  memcpy(dst, val, len + 1);
+  return TRUE;
+}
+
+// 严格解析正整数（拒绝负号/非数字/0/超范围）
+static BOOL kr_parse_positive_dword(const char *s, DWORD *out) {
+  if (!s || !*s || !out) {
+    return FALSE;
+  }
+  for (const char *p = s; *p; p++) {
+    if (*p < '0' || *p > '9') {
+      return FALSE;
+    }
+  }
+  errno = 0;
+  char *end = NULL;
+  unsigned long v = strtoul(s, &end, 10);
+  if (errno != 0 || end == s || *end != '\0' || v == 0) {
+    return FALSE;
+  }
+  *out = (DWORD)v;
+  return TRUE;
+}
+
+// level: 0=info, 1=warning, 2=error；日志文件 UTF-8 追加，stdout 输出关键结果
+static void kr_log(HANDLE hLog, int level, const char *fmt, ...) {
+  char msg[2048];
+  va_list ap;
+  // 旧版 msvcrt 的 vsnprintf 截断时不补 '\0'，整块清零避免读取未初始化栈数据
+  memset(msg, 0, sizeof(msg));
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg) - 1, fmt, ap);
+  va_end(ap);
+
+  if (level == 2) {
+    printf("Error: %s\n", msg);
+  } else if (level == 1) {
+    printf("Warning: %s\n", msg);
+  } else {
+    printf("%s\n", msg);
+  }
+  fflush(stdout);
+
+  if (hLog != INVALID_HANDLE_VALUE) {
+    SYSTEMTIME st;
+    char line[2304];
+    memset(line, 0, sizeof(line));
+    GetLocalTime(&st);
+    const char *tag = (level == 2) ? " ERROR: " : (level == 1 ? " WARNING: " : " ");
+    int n = snprintf(line, sizeof(line) - 1,
+                     "%04u-%02u-%02u %02u:%02u:%02u [kill_restart]%s%s\r\n",
+                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                     st.wSecond, tag, msg);
+    if (n > 0) {
+      size_t wlen = strnlen(line, sizeof(line) - 1);
+      DWORD written = 0;
+      WriteFile(hLog, line, (DWORD)wlen, &written, NULL);
+    }
+  }
+}
+
+// 递归创建目录（逐级 CreateDirectoryW，已存在不报错）
+static void kr_mkdirs_wide(const wchar_t *dir) {
+  wchar_t tmp[KR_MAX_PATH];
+  size_t len;
+  if (!dir) {
+    return;
+  }
+  len = wcslen(dir);
+  if (len == 0 || len >= KR_MAX_PATH) {
+    return;
+  }
+  wcscpy(tmp, dir);
+  for (size_t i = 0; i < len; i++) {
+    if (tmp[i] == L'\\' || tmp[i] == L'/') {
+      if (i == 0) {
+        continue;
+      }
+      if (i == 2 && tmp[1] == L':') {
+        continue; // 跳过 "C:\"
+      }
+      wchar_t saved = tmp[i];
+      tmp[i] = L'\0';
+      if (tmp[0] != L'\0') {
+        CreateDirectoryW(tmp, NULL);
+      }
+      tmp[i] = saved;
+    }
+  }
+  CreateDirectoryW(tmp, NULL);
+}
+
+static void kr_ensure_parent_dir_wide(const wchar_t *file_path) {
+  wchar_t dir[KR_MAX_PATH];
+  size_t len;
+  if (!file_path) {
+    return;
+  }
+  len = wcslen(file_path);
+  if (len == 0 || len >= KR_MAX_PATH) {
+    return;
+  }
+  wcscpy(dir, file_path);
+  wchar_t *slash = wcsrchr(dir, L'\\');
+  wchar_t *slash2 = wcsrchr(dir, L'/');
+  if (slash2 && (!slash || slash2 > slash)) {
+    slash = slash2;
+  }
+  if (!slash) {
+    return;
+  }
+  if (slash == dir + 2 && dir[1] == L':') {
+    return; // 盘根目录
+  }
+  *slash = L'\0';
+  if (dir[0] != L'\0') {
+    kr_mkdirs_wide(dir);
+  }
+}
+
+// 规范化绝对路径并去掉末尾多余分隔符（保留 "C:\"）
+static BOOL kr_normalize_wide_path(const wchar_t *in, wchar_t *out,
+                                   DWORD out_count) {
+  DWORD n;
+  size_t len;
+  if (!in || !out || out_count == 0) {
+    return FALSE;
+  }
+  n = GetFullPathNameW(in, out_count, out, NULL);
+  if (n == 0 || n >= out_count) {
+    return FALSE;
+  }
+  len = wcslen(out);
+  while (len > 1 && (out[len - 1] == L'\\' || out[len - 1] == L'/')) {
+    if (len == 3 && out[1] == L':') {
+      break;
+    }
+    out[--len] = L'\0';
+  }
+  return TRUE;
+}
+
+// 展开 8.3 短名(如 C:\PROGRA~1)；整条路径不存在时展开最长的已存在前缀，
+// 再把剩余后缀拼回去。失败返回 FALSE，调用方保留原路径即可。
+static BOOL kr_expand_short_path(const wchar_t *in, wchar_t *out, DWORD count) {
+  DWORD n;
+  size_t len;
+  if (!in || !out || count == 0) {
+    return FALSE;
+  }
+  n = GetLongPathNameW(in, out, count);
+  if (n > 0 && n < count) {
+    out[n] = L'\0';
+    return TRUE;
+  }
+  len = wcslen(in);
+  if (len == 0 || len >= KR_MAX_PATH) {
+    return FALSE;
+  }
+  size_t cut = len;
+  while (cut > 0) {
+    size_t pos = cut;
+    while (pos > 0 && in[pos - 1] != L'\\' && in[pos - 1] != L'/') {
+      pos--;
+    }
+    if (pos == 0) {
+      return FALSE; // 没有可缩短的路径分量
+    }
+    size_t prefix_len = pos - 1;
+    if (prefix_len == 0 || prefix_len >= KR_MAX_PATH) {
+      return FALSE;
+    }
+    wchar_t prefix[KR_MAX_PATH];
+    wmemcpy(prefix, in, prefix_len);
+    prefix[prefix_len] = L'\0';
+    n = GetLongPathNameW(prefix, out, count);
+    if (n > 0 && n < count) {
+      size_t suffix_len = len - prefix_len;
+      if ((size_t)n + suffix_len >= count) {
+        return FALSE;
+      }
+      wmemcpy(out + n, in + prefix_len, suffix_len);
+      out[n + suffix_len] = L'\0';
+      return TRUE;
+    }
+    cut = prefix_len;
+  }
+  return FALSE;
+}
+
+// 规范化参数里的路径(转绝对路径 + 去尾随分隔符 + 去 \\?\ 前缀 + 展开 8.3 短名)，
+// 统一使用规范化后的路径做校验和文件操作，避免尾随 "\" 拼出 "...\.old_xxx"
+// 也避免用短名表示同一路径绕过重叠/安全校验
+static BOOL kr_normalize_arg_wide(wchar_t *path, DWORD count) {
+  wchar_t tmp[KR_MAX_PATH];
+  const wchar_t *src = path;
+  if (!path || count == 0) {
+    return FALSE;
+  }
+  if (_wcsnicmp(src, L"\\\\?\\UNC\\", 8) == 0) {
+    wchar_t unc[KR_MAX_PATH];
+    if (_snwprintf(unc, KR_MAX_PATH - 1, L"\\\\%ls", src + 8) < 0) {
+      return FALSE;
+    }
+    unc[KR_MAX_PATH - 1] = L'\0';
+    if (!kr_normalize_wide_path(unc, tmp, KR_MAX_PATH)) {
+      return FALSE;
+    }
+  } else if (wcsncmp(src, L"\\\\?\\", 4) == 0 && src[4] != L'\0' &&
+             ((src[4] >= L'A' && src[4] <= L'Z') ||
+              (src[4] >= L'a' && src[4] <= L'z')) &&
+             src[5] == L':') {
+    if (!kr_normalize_wide_path(src + 4, tmp, KR_MAX_PATH)) {
+      return FALSE;
+    }
+  } else {
+    if (!kr_normalize_wide_path(src, tmp, KR_MAX_PATH)) {
+      return FALSE;
+    }
+  }
+  wchar_t expanded[KR_MAX_PATH];
+  if (kr_expand_short_path(tmp, expanded, KR_MAX_PATH)) {
+    wcscpy(tmp, expanded);
+  }
+  // 拒绝未识别的设备命名空间(\\?\Volume{...}、\\.\、\??\ 等)：
+  // 这类路径无法做可靠的重叠/盘根比较，且可能绕过安全校验
+  if (wcsncmp(tmp, L"\\\\?\\", 4) == 0 ||
+      wcsncmp(tmp, L"\\\\.\\", 4) == 0 ||
+      wcsncmp(tmp, L"\\??\\", 4) == 0) {
+    return FALSE;
+  }
+  if (wcslen(tmp) >= count) {
+    return FALSE;
+  }
+  wcscpy(path, tmp);
+  return TRUE;
+}
+
+// 查询路径状态: 1=存在(*out_attrs 为属性), 0=不存在, -1=访问错误/无法判断
+static int kr_query_attrs(const wchar_t *path, DWORD *out_attrs) {
+  DWORD a;
+  if (!path) {
+    return -1;
+  }
+  a = GetFileAttributesW(path);
+  if (a != INVALID_FILE_ATTRIBUTES) {
+    if (out_attrs) {
+      *out_attrs = a;
+    }
+    return 1;
+  }
+  DWORD err = GetLastError();
+  if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+    return 0;
+  }
+  return -1;
+}
+
+// 取 UNC 路径的卷前缀长度(\\server\share 结束位置，不含后续分隔符)
+static size_t kr_unc_volume_prefix_len(const wchar_t *p) {
+  size_t i;
+  if (!p || p[0] != L'\\' || p[1] != L'\\') {
+    return 0;
+  }
+  i = 2;
+  while (p[i] && p[i] != L'\\') {
+    i++;
+  }
+  if (p[i] != L'\\') {
+    return 0; // 只有 server 没有 share
+  }
+  i++;
+  while (p[i] && p[i] != L'\\') {
+    i++;
+  }
+  return i; // 到 share 末尾(后面若是 '\' 或结尾都算同一卷)
+}
+
+// 两个规范化路径是否在同一卷(盘符或 UNC 共享前缀一致)
+static BOOL kr_same_volume(const wchar_t *a, const wchar_t *b) {
+  size_t alen, blen, i;
+  if (!a || !b) {
+    return FALSE;
+  }
+  if (a[0] == L'\\' && a[1] == L'\\') {
+    // UNC: 比较 \\server\share 前缀(共享根与其子目录视为同卷)
+    alen = kr_unc_volume_prefix_len(a);
+    blen = kr_unc_volume_prefix_len(b);
+    if (alen == 0 || blen == 0 || alen != blen) {
+      return FALSE;
+    }
+    return _wcsnicmp(a, b, alen) == 0;
+  }
+  if (b[0] == L'\\' && b[1] == L'\\') {
+    return FALSE;
+  }
+  if (a[1] != L':' || b[1] != L':') {
+    return FALSE;
+  }
+  for (i = 0; i < 2; i++) {
+    wchar_t ca = a[i], cb = b[i];
+    if (ca >= L'a' && ca <= L'z') ca = (wchar_t)(ca - 32);
+    if (cb >= L'a' && cb <= L'z') cb = (wchar_t)(cb - 32);
+    if (ca != cb) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+// 是否盘根("C:\") 或 UNC 共享根("\\server\share")
+static BOOL kr_is_root_wide(const wchar_t *path) {
+  size_t len;
+  if (!path) {
+    return FALSE;
+  }
+  len = wcslen(path);
+  if (len == 0) {
+    return FALSE;
+  }
+  if (len == 1 && path[0] == L'\\') {
+    return TRUE;
+  }
+  if (len == 2 && path[1] == L':' &&
+      ((path[0] >= L'A' && path[0] <= L'Z') ||
+       (path[0] >= L'a' && path[0] <= L'z'))) {
+    return TRUE;
+  }
+  if (len == 3 && path[1] == L':' && path[2] == L'\\') {
+    return TRUE;
+  }
+  // UNC: \\server\share 只有两段
+  if (len > 2 && path[0] == L'\\' && path[1] == L'\\') {
+    int parts = 0;
+    for (size_t i = 2; i < len; i++) {
+      if (path[i] == L'\\') {
+        parts++;
+      }
+    }
+    if (parts == 1 && path[len - 1] != L'\\') {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+// 取长路径名(展开 8.3 短名)；失败时回退为规范化后的原路径
+static BOOL kr_to_long_path(const wchar_t *in, wchar_t *out, DWORD count) {
+  DWORD n;
+  size_t len;
+  if (!in || !out || count == 0) {
+    return FALSE;
+  }
+  n = GetLongPathNameW(in, out, count);
+  if (n == 0 || n >= count) {
+    if (!kr_normalize_wide_path(in, out, count)) {
+      return FALSE;
+    }
+  }
+  len = wcslen(out);
+  while (len > 1 && (out[len - 1] == L'\\' || out[len - 1] == L'/')) {
+    if (len == 3 && out[1] == L':') {
+      break;
+    }
+    out[--len] = L'\0';
+  }
+  return TRUE;
+}
+
+// 比较 --path 与进程映像路径是否同一个文件路径
+// (全路径规范化 + 去 \\?\ 前缀 + 长路径展开 + 大小写不敏感)
+static BOOL kr_same_image_path(const wchar_t *target_norm,
+                               const wchar_t *image_raw) {
+  wchar_t target_long[KR_MAX_PATH];
+  wchar_t image_norm[KR_MAX_PATH];
+  wchar_t image_long[KR_MAX_PATH];
+  if (!kr_to_long_path(target_norm, target_long, KR_MAX_PATH)) {
+    return FALSE;
+  }
+  // 映像路径可能带 \\?\ 前缀(QueryFullProcessImageNameW 对长路径/特殊进程返回)，
+  // 先按参数口径规范化去掉前缀，再展开 8.3 短名后比较
+  if (wcslen(image_raw) >= KR_MAX_PATH) {
+    return FALSE;
+  }
+  wcscpy(image_norm, image_raw);
+  if (!kr_normalize_arg_wide(image_norm, KR_MAX_PATH)) {
+    return FALSE;
+  }
+  if (!kr_to_long_path(image_norm, image_long, KR_MAX_PATH)) {
+    return FALSE;
+  }
+  return _wcsicmp(target_long, image_long) == 0;
+}
+
+// 以规范化 app 目录计算互斥锁名(不同安装目录互不阻塞, 同一 app 串行)
+static void kr_mutex_name(const wchar_t *app_dir, wchar_t *out, size_t out_count) {
+  unsigned int h = 2166136261u;
+  for (const wchar_t *s = app_dir; *s; s++) {
+    wchar_t c = *s;
+    if (c >= L'A' && c <= L'Z') {
+      c = (wchar_t)(c + 32);
+    }
+    h ^= (unsigned int)(c & 0xFFFF);
+    h *= 16777619u;
+  }
+  _snwprintf(out, out_count - 1, L"Local\\spcmd_kill_restart_%08x", h);
+  out[out_count - 1] = L'\0';
+}
+
+// 判断 parent 是否等于 child 或为其祖先目录（入参须已规范化）
+static BOOL kr_is_same_or_ancestor(const wchar_t *parent,
+                                   const wchar_t *child) {
+  size_t plen = wcslen(parent);
+  size_t clen = wcslen(child);
+  if (plen == 0 || plen > clen) {
+    return FALSE;
+  }
+  if (_wcsnicmp(parent, child, plen) != 0) {
+    return FALSE;
+  }
+  if (plen == clen) {
+    return TRUE;
+  }
+  if (child[plen] == L'\\' || child[plen] == L'/') {
+    return TRUE;
+  }
+  return parent[plen - 1] == L'\\' || parent[plen - 1] == L'/';
+}
+
+// 递归删除目录（含只读属性文件）；路径不存在视为成功。
+// 不跟随重解析点(junction/符号链接)：遇到只删除链接本身，不进入目标。
+static BOOL kr_delete_tree_wide(const wchar_t *path) {
+  DWORD attrs = 0;
+  int q = kr_query_attrs(path, &attrs);
+  if (q == 0) {
+    return TRUE; // 本就不存在
+  }
+  if (q < 0) {
+    return FALSE; // 访问被拒绝等: 不能当成功
+  }
+  if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+    // junction/符号链接目录: 只删链接本身(RemoveDirectory 不删除目标内容)
+    // 不清除目标属性，避免影响链接指向的真实目录
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+      return RemoveDirectoryW(path) != 0;
+    }
+    return DeleteFileW(path) != 0;
+  }
+  if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+    SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    return DeleteFileW(path) != 0;
+  }
+
+  wchar_t pattern[KR_MAX_PATH];
+  int n = _snwprintf(pattern, KR_MAX_PATH - 1, L"%ls\\*", path);
+  if (n < 0 || n >= KR_MAX_PATH - 1) {
+    SetLastError(ERROR_BUFFER_OVERFLOW);
+    return FALSE;
+  }
+  pattern[KR_MAX_PATH - 1] = L'\0';
+
+  WIN32_FIND_DATAW fd;
+  HANDLE hFind = FindFirstFileW(pattern, &fd);
+  BOOL ok = TRUE;
+  DWORD firstErr = 0;
+  if (hFind != INVALID_HANDLE_VALUE) {
+    do {
+      if (wcscmp(fd.cFileName, L".") == 0 ||
+          wcscmp(fd.cFileName, L"..") == 0) {
+        continue;
+      }
+      wchar_t child[KR_MAX_PATH];
+      int cn = _snwprintf(child, KR_MAX_PATH - 1, L"%ls\\%ls", path,
+                          fd.cFileName);
+      if (cn < 0 || cn >= KR_MAX_PATH - 1) {
+        if (firstErr == 0) {
+          firstErr = ERROR_BUFFER_OVERFLOW;
+        }
+        ok = FALSE;
+        continue;
+      }
+      child[KR_MAX_PATH - 1] = L'\0';
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        // 不进入 junction/符号链接目标，也不对链接调 SetFileAttributesW
+        // (该 API 会跟随链接修改目标属性)，只删链接本身
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+          if (!RemoveDirectoryW(child)) {
+            if (firstErr == 0) {
+              firstErr = GetLastError();
+            }
+            ok = FALSE;
+          }
+        } else {
+          if (!DeleteFileW(child)) {
+            if (firstErr == 0) {
+              firstErr = GetLastError();
+            }
+            ok = FALSE;
+          }
+        }
+      } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if (!kr_delete_tree_wide(child)) {
+          if (firstErr == 0) {
+            firstErr = GetLastError();
+          }
+          ok = FALSE;
+        }
+      } else {
+        SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
+        if (!DeleteFileW(child)) {
+          if (firstErr == 0) {
+            firstErr = GetLastError();
+          }
+          ok = FALSE;
+        }
+      }
+    } while (FindNextFileW(hFind, &fd));
+    if (GetLastError() != ERROR_NO_MORE_FILES && firstErr == 0) {
+      firstErr = GetLastError();
+      ok = FALSE;
+    }
+    FindClose(hFind);
+  } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+    firstErr = GetLastError();
+    ok = FALSE;
+  }
+  if (ok) {
+    SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    if (!RemoveDirectoryW(path)) {
+      firstErr = GetLastError();
+      ok = FALSE;
+    }
+  }
+  if (!ok) {
+    SetLastError(firstErr ? firstErr : ERROR_GEN_FAILURE);
+  }
+  return ok;
+}
+
+// 从 exe 完整路径提取所在目录
+static void kr_get_parent_dir_wide(const wchar_t *file_path,
+                                   wchar_t *out, int out_count) {
+  size_t len = wcslen(file_path);
+  if (len >= (size_t)out_count) {
+    len = (size_t)out_count - 1;
+  }
+  wcsncpy(out, file_path, len);
+  out[len] = L'\0';
+  wchar_t *slash = wcsrchr(out, L'\\');
+  wchar_t *slash2 = wcsrchr(out, L'/');
+  if (slash2 && (!slash || slash2 > slash)) {
+    slash = slash2;
+  }
+  if (!slash) {
+    wcscpy(out, L".");
+    return;
+  }
+  if (slash == out + 2 && out[1] == L':') {
+    slash[1] = L'\0'; // 保留 "C:\"
+  } else {
+    *slash = L'\0';
+  }
+}
+
+// 返回 0 成功 / 2 旧进程处理失败 / 3 旧目录改名失败 /
+//      4 新目录顶上失败(已回滚) / 5 启动新进程失败(不回滚)
+// 等待已打开句柄的旧进程退出，超时后强杀；返回 TRUE 表示进程已退出
+static BOOL kr_wait_or_kill(HANDLE hOld, const KillRestartParams *p,
+                            HANDLE hLog) {
+  DWORD waited = 0;
+  DWORD timeoutMs = (DWORD)p->wait_timeout * 1000u;
+  BOOL exited = FALSE;
+  while (waited < timeoutMs) {
+    DWORD r = WaitForSingleObject(hOld, 500);
+    if (r == WAIT_OBJECT_0) {
+      exited = TRUE;
+      break;
+    }
+    waited += 500;
+  }
+  if (!exited && WaitForSingleObject(hOld, 0) == WAIT_OBJECT_0) {
+    exited = TRUE;
+  }
+  if (exited) {
+    kr_log(hLog, 0, "old process (pid=%lu) exited", p->pid);
+    return TRUE;
+  }
+
+  kr_log(hLog, 1, "old process (pid=%lu) still alive after %d s, terminating",
+         p->pid, p->wait_timeout);
+  if (!TerminateProcess(hOld, 0)) {
+    DWORD err = GetLastError();
+    kr_log(hLog, 1, "TerminateProcess failed (error=%lu)", err);
+  }
+  if (WaitForSingleObject(hOld, 3000) == WAIT_OBJECT_0) {
+    kr_log(hLog, 0, "old process terminated");
+    return TRUE;
+  }
+  kr_log(hLog, 2,
+         "old process (pid=%lu) still alive after kill, abort (no swap)",
+         p->pid);
+  return FALSE;
+}
+
+static int kr_run(const KillRestartParams *p, HANDLE hLog) {
+  kr_log(hLog, 0, "=== kill_restart start, pid=%lu, timeout=%d ===", p->pid,
+         p->wait_timeout);
+
+  // 1. 处理旧进程
+  HANDLE hOld = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
+                                PROCESS_TERMINATE | SYNCHRONIZE,
+                            FALSE, p->pid);
+  if (hOld == NULL) {
+    DWORD err = GetLastError();
+    if (err == ERROR_INVALID_PARAMETER) {
+      kr_log(hLog, 0, "old process (pid=%lu) not found, treat as exited",
+             p->pid);
+    } else {
+      kr_log(hLog, 2,
+             "failed to open old process (pid=%lu, error=%lu), abort", p->pid,
+             err);
+      return 2;
+    }
+  } else if (WaitForSingleObject(hOld, 0) == WAIT_OBJECT_0) {
+    // 进程句柄存在但进程已退出(PID 尚未被复用): 直接视为已退出
+    kr_log(hLog, 0, "old process (pid=%lu) already exited", p->pid);
+    CloseHandle(hOld);
+  } else {
+    // 校验映像路径，防止 PID 已被其它进程复用导致误杀
+    WCHAR imagePath[KR_MAX_PATH];
+    if (!kr_get_process_image_path(hOld, imagePath, KR_MAX_PATH)) {
+      DWORD err = GetLastError();
+      if (WaitForSingleObject(hOld, 0) == WAIT_OBJECT_0) {
+        kr_log(hLog, 0, "old process (pid=%lu) already exited, treat as exited",
+               p->pid);
+        CloseHandle(hOld);
+      } else {
+        kr_log(hLog, 2,
+               "failed to get image path of pid=%lu (error=%lu), abort", p->pid,
+               err);
+        CloseHandle(hOld);
+        return 2;
+      }
+    } else {
+      WCHAR normTarget[KR_MAX_PATH];
+      WCHAR normImage[KR_MAX_PATH];
+      if (!kr_normalize_wide_path(p->exe_path, normTarget, KR_MAX_PATH) ||
+          !kr_normalize_wide_path(imagePath, normImage, KR_MAX_PATH)) {
+        kr_log(hLog, 2, "failed to normalize process path, abort");
+        CloseHandle(hOld);
+        return 2;
+      }
+
+      if (!kr_same_image_path(normTarget, imagePath)) {
+        char *imgUtf8 = kr_wide_to_utf8(normImage);
+        kr_log(hLog, 0,
+               "pid=%lu image path mismatch (%s), treat old process as exited",
+               p->pid, imgUtf8 ? imgUtf8 : "?");
+        free(imgUtf8);
+        CloseHandle(hOld);
+      } else {
+        BOOL ok = kr_wait_or_kill(hOld, p, hLog);
+        CloseHandle(hOld);
+        if (!ok) {
+          return 2;
+        }
+      }
+    }
+  }
+
+  // 与 VBS 行为一致：等 1 秒让旧进程文件句柄/杀毒扫描释放
+  Sleep(1000);
+
+  // 2. 目录切换：app -> app.old_<时间戳>，staging -> app
+  // 同一秒内已有同名 app.old_* 时(如上次启动失败残留)追加序号，避免 MoveFile 撞名失败
+  WCHAR oldDir[KR_MAX_PATH];
+  SYSTEMTIME now;
+  GetLocalTime(&now);
+  char *oldDirUtf8 = NULL;
+  BOOL oldComposed = FALSE;
+  for (int seq = 0; seq < 1000; seq++) {
+    int n;
+    if (seq == 0) {
+      n = _snwprintf(oldDir, KR_MAX_PATH - 1,
+                     L"%ls.old_%04u%02u%02u_%02u%02u%02u", p->app_dir,
+                     now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+                     now.wSecond);
+    } else {
+      n = _snwprintf(oldDir, KR_MAX_PATH - 1,
+                     L"%ls.old_%04u%02u%02u_%02u%02u%02u_%03d", p->app_dir,
+                     now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+                     now.wSecond, seq);
+    }
+    if (n < 0 || n >= KR_MAX_PATH - 1) {
+      break;
+    }
+    oldDir[KR_MAX_PATH - 1] = L'\0';
+    oldComposed = TRUE;
+    if (GetFileAttributesW(oldDir) == INVALID_FILE_ATTRIBUTES) {
+      break;
+    }
+  }
+  if (!oldComposed) {
+    kr_log(hLog, 2, "old app dir path too long, abort");
+    return 3;
+  }
+
+  DWORD appAttr = 0;
+  int appQ = kr_query_attrs(p->app_dir, &appAttr);
+  if (appQ < 0) {
+    DWORD err = GetLastError();
+    kr_log(hLog, 2, "cannot access old app dir (error=%lu): %s", err,
+           p->app_dir_utf8);
+    return 3;
+  }
+  BOOL movedOld = FALSE;
+  if (appQ == 1) {
+    if (!MoveFileW(p->app_dir, oldDir)) {
+      DWORD err = GetLastError();
+      kr_log(hLog, 2, "failed to move old app dir away (error=%lu): %s", err,
+             p->app_dir_utf8);
+      return 3;
+    }
+    movedOld = TRUE;
+    oldDirUtf8 = kr_wide_to_utf8(oldDir);
+    kr_log(hLog, 0, "old app dir moved to: %s",
+           oldDirUtf8 ? oldDirUtf8 : "?");
+    if (!MoveFileW(p->staging_dir, p->app_dir)) {
+      DWORD err = GetLastError();
+      kr_log(hLog, 2,
+             "failed to move staging app dir in (error=%lu): %s", err,
+             p->staging_dir_utf8);
+      kr_log(hLog, 1, "rollback: restore old app dir");
+      if (!MoveFileW(oldDir, p->app_dir)) {
+        DWORD rerr = GetLastError();
+        kr_log(hLog, 2,
+               "rollback failed (error=%lu), old app dir kept at: %s", rerr,
+               oldDirUtf8 ? oldDirUtf8 : "?");
+      } else {
+        kr_log(hLog, 0, "rollback ok, old app dir restored");
+      }
+      free(oldDirUtf8);
+      return 4;
+    }
+  } else {
+    kr_log(hLog, 1, "app dir not found, move staging dir in directly");
+    if (!MoveFileW(p->staging_dir, p->app_dir)) {
+      DWORD err = GetLastError();
+      kr_log(hLog, 2,
+             "failed to move staging app dir in (error=%lu): %s", err,
+             p->staging_dir_utf8);
+      return 4;
+    }
+  }
+  kr_log(hLog, 0, "app dir swap success");
+
+  // 3. 启动新进程（CreateProcessW 无参数，工作目录 --workdir 或 exe 所在目录）
+  BOOL startedNew = FALSE;
+  if (!p->no_restart) {
+    WCHAR workDir[KR_MAX_PATH];
+    BOOL useGiven = p->has_work_dir;
+    if (useGiven) {
+      DWORD wattr = GetFileAttributesW(p->work_dir);
+      if (wattr == INVALID_FILE_ATTRIBUTES ||
+          !(wattr & FILE_ATTRIBUTE_DIRECTORY)) {
+        kr_log(hLog, 1, "workdir invalid, fallback to exe dir: %s",
+               p->work_dir_utf8);
+        useGiven = FALSE;
+      }
+    }
+    if (useGiven) {
+      wcsncpy(workDir, p->work_dir, KR_MAX_PATH - 1);
+      workDir[KR_MAX_PATH - 1] = L'\0';
+    } else {
+      kr_get_parent_dir_wide(p->exe_path, workDir, KR_MAX_PATH);
+    }
+
+    WCHAR cmdLine[KR_MAX_PATH + 4];
+    int cn = _snwprintf(cmdLine, KR_MAX_PATH + 3, L"\"%ls\"", p->exe_path);
+    if (cn < 0 || cn >= KR_MAX_PATH + 3) {
+      kr_log(hLog, 2, "command line too long");
+      free(oldDirUtf8);
+      return 5;
+    }
+    cmdLine[KR_MAX_PATH + 3] = L'\0';
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(NULL, cmdLine, NULL, NULL, FALSE, 0, NULL, workDir,
+                        &si, &pi)) {
+      DWORD err = GetLastError();
+      kr_log(hLog, 2, "failed to start new process (error=%lu): %s", err,
+             p->exe_path_utf8);
+      kr_log(hLog, 2,
+             "app dir already switched to new version, no rollback");
+      free(oldDirUtf8);
+      return 5;
+    }
+    kr_log(hLog, 0, "new process started (pid=%lu)", pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    startedNew = TRUE;
+  } else {
+    kr_log(hLog, 0, "no-restart specified, skip starting new process");
+  }
+
+  // 4. 清理：启动新进程后延迟 1 秒再清理 app.old 与 --tmp-dir
+  if (startedNew) {
+    Sleep(1000);
+  }
+  if (movedOld) {
+    if (kr_delete_tree_wide(oldDir)) {
+      kr_log(hLog, 0, "old app dir cleaned: %s",
+             oldDirUtf8 ? oldDirUtf8 : "?");
+    } else {
+      DWORD err = GetLastError();
+      kr_log(hLog, 1, "failed to clean old app dir (error=%lu): %s", err,
+             oldDirUtf8 ? oldDirUtf8 : "?");
+    }
+  }
+  if (p->has_tmp_dir) {
+    if (kr_delete_tree_wide(p->tmp_dir)) {
+      kr_log(hLog, 0, "tmp dir cleaned: %s", p->tmp_dir_utf8);
+    } else {
+      DWORD err = GetLastError();
+      kr_log(hLog, 1, "failed to clean tmp dir (error=%lu): %s", err,
+             p->tmp_dir_utf8);
+    }
+  }
+  free(oldDirUtf8);
+
+  kr_log(hLog, 0, "=== kill_restart success ===");
+  return 0;
+}
+
+// 参数/路径校验失败: 同时输出到 stdout 与日志(若已打开)，关闭日志句柄并返回 1
+static int kr_cli_fail(HANDLE hLog, const char *fmt, ...) {
+  char msg[2048];
+  va_list ap;
+  memset(msg, 0, sizeof(msg));
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg) - 1, fmt, ap);
+  va_end(ap);
+  kr_log(hLog, 2, "%s", msg);
+  if (hLog != INVALID_HANDLE_VALUE) {
+    CloseHandle(hLog);
+  }
+  return 1;
+}
+
+int cmd_kill_restart(int argc, char *argv[]) {
+  for (int i = 2; i < argc; i++) {
+    if (strcmp(argv[i], "--h") == 0 || strcmp(argv[i], "--help") == 0) {
+      printf("Usage: spcmd kill_restart --pid=<pid> --path=<exe_path> "
+             "--app-dir=<dir> --staging-dir=<dir> [--tmp-dir=<dir>] "
+             "[--workdir=<dir>] [--log=<file>] [--wait-timeout=<seconds>] "
+             "[--no-restart]\n");
+      printf("Exit codes: 0 success, 1 invalid args, 2 old process failed, "
+             "3 move old app dir failed, 4 move staging dir failed (rolled "
+             "back), 5 start new process failed\n");
+      return 0;
+    }
+  }
+
+  KillRestartParams p;
+  ZeroMemory(&p, sizeof(p));
+  p.wait_timeout = 30;
+
+  char pidStr[32] = {0};
+  char timeoutStr[32] = {0};
+  char logUtf8[KR_MAX_PATH] = {0};
+  BOOL hasPid = FALSE;
+  BOOL hasPath = FALSE;
+  BOOL hasAppDir = FALSE;
+  BOOL hasStaging = FALSE;
+  BOOL hasLog = FALSE;
+  BOOL hasTimeout = FALSE;
+  BOOL timeoutTooLong = FALSE;
+  HANDLE hLog = INVALID_HANDLE_VALUE;
+
+  for (int i = 2; i < argc; i++) {
+    const char *arg = argv[i];
+    if (strncmp(arg, "--pid=", 6) == 0) {
+      if (!kr_copy_arg(pidStr, sizeof(pidStr), arg + 6)) {
+        printf("Error: --pid value too long\n");
+        return 1;
+      }
+      hasPid = TRUE;
+    } else if (strncmp(arg, "--path=", 7) == 0) {
+      if (!kr_copy_arg(p.exe_path_utf8, sizeof(p.exe_path_utf8), arg + 7)) {
+        printf("Error: --path value too long\n");
+        return 1;
+      }
+      hasPath = TRUE;
+    } else if (strncmp(arg, "--app-dir=", 10) == 0) {
+      if (!kr_copy_arg(p.app_dir_utf8, sizeof(p.app_dir_utf8), arg + 10)) {
+        printf("Error: --app-dir value too long\n");
+        return 1;
+      }
+      hasAppDir = TRUE;
+    } else if (strncmp(arg, "--staging-dir=", 14) == 0) {
+      if (!kr_copy_arg(p.staging_dir_utf8, sizeof(p.staging_dir_utf8),
+                       arg + 14)) {
+        printf("Error: --staging-dir value too long\n");
+        return 1;
+      }
+      hasStaging = TRUE;
+    } else if (strncmp(arg, "--tmp-dir=", 10) == 0) {
+      // 空值会被 GetFullPathNameW 解析成当前目录，可能在清理时误删整个 cwd
+      if (arg[10] == '\0' ||
+          !kr_copy_arg(p.tmp_dir_utf8, sizeof(p.tmp_dir_utf8), arg + 10)) {
+        printf("Error: --tmp-dir must not be empty or too long\n");
+        return 1;
+      }
+      p.has_tmp_dir = TRUE;
+    } else if (strncmp(arg, "--workdir=", 10) == 0) {
+      if (arg[10] == '\0' ||
+          !kr_copy_arg(p.work_dir_utf8, sizeof(p.work_dir_utf8), arg + 10)) {
+        printf("Error: --workdir must not be empty or too long\n");
+        return 1;
+      }
+      p.has_work_dir = TRUE;
+    } else if (strncmp(arg, "--log=", 6) == 0) {
+      if (arg[6] == '\0' ||
+          !kr_copy_arg(logUtf8, sizeof(logUtf8), arg + 6)) {
+        printf("Error: --log must not be empty or too long\n");
+        return 1;
+      }
+      hasLog = TRUE;
+    } else if (strncmp(arg, "--wait-timeout=", 15) == 0) {
+      hasTimeout = TRUE;
+      // 空值/超长都视为非法，稍后统一告警并使用默认 30
+      if (!kr_copy_arg(timeoutStr, sizeof(timeoutStr), arg + 15) ||
+          arg[15] == '\0') {
+        timeoutTooLong = TRUE;
+        timeoutStr[0] = '\0';
+      } else {
+        timeoutTooLong = FALSE;
+      }
+    } else if (strcmp(arg, "--no-restart") == 0) {
+      p.no_restart = TRUE;
+    } else {
+      // 显式全参数：未知参数直接报错，避免拼写错误被静默忽略(如 --no_restart 变成意外重启)
+      printf("Error: unknown argument: %s\n", arg);
+      return 1;
+    }
+  }
+
+  // 参数校验
+  if (!hasPid || !kr_parse_positive_dword(pidStr, &p.pid)) {
+    printf("Error: valid --pid (<pid>) is required\n");
+    return 1;
+  }
+  if (!hasPath || p.exe_path_utf8[0] == '\0') {
+    printf("Error: --path is required\n");
+    return 1;
+  }
+  if (!hasAppDir || p.app_dir_utf8[0] == '\0') {
+    printf("Error: --app-dir is required\n");
+    return 1;
+  }
+  if (!hasStaging || p.staging_dir_utf8[0] == '\0') {
+    printf("Error: --staging-dir is required\n");
+    return 1;
+  }
+
+  if (!kr_utf8_to_wide(p.exe_path_utf8, p.exe_path, KR_MAX_PATH) ||
+      !kr_utf8_to_wide(p.app_dir_utf8, p.app_dir, KR_MAX_PATH) ||
+      !kr_utf8_to_wide(p.staging_dir_utf8, p.staging_dir, KR_MAX_PATH)) {
+    printf("Error: failed to convert path to Unicode\n");
+    return 1;
+  }
+  if (p.has_tmp_dir &&
+      !kr_utf8_to_wide(p.tmp_dir_utf8, p.tmp_dir, KR_MAX_PATH)) {
+    printf("Error: failed to convert --tmp-dir to Unicode\n");
+    return 1;
+  }
+  if (p.has_work_dir &&
+      !kr_utf8_to_wide(p.work_dir_utf8, p.work_dir, KR_MAX_PATH)) {
+    printf("Error: failed to convert --workdir to Unicode\n");
+    return 1;
+  }
+
+  // 统一规范化为绝对路径(去尾随分隔符/展开相对路径/去 \\?\ 前缀)
+  if (!kr_normalize_arg_wide(p.exe_path, KR_MAX_PATH) ||
+      !kr_normalize_arg_wide(p.app_dir, KR_MAX_PATH) ||
+      !kr_normalize_arg_wide(p.staging_dir, KR_MAX_PATH)) {
+    printf("Error: failed to normalize path arguments\n");
+    return 1;
+  }
+  if (p.has_tmp_dir && !kr_normalize_arg_wide(p.tmp_dir, KR_MAX_PATH)) {
+    printf("Error: failed to normalize --tmp-dir\n");
+    return 1;
+  }
+  if (p.has_work_dir && !kr_normalize_arg_wide(p.work_dir, KR_MAX_PATH)) {
+    printf("Error: failed to normalize --workdir\n");
+    return 1;
+  }
+
+  // 尽早打开日志文件：调用方通常以 DETACHED_PROCESS 启动，stdout 不可见，
+  // 后续路径校验失败也必须能落到 update.log 里便于现场定位
+  if (hasLog) {
+    WCHAR logW[KR_MAX_PATH];
+    if (!kr_utf8_to_wide(logUtf8, logW, KR_MAX_PATH) ||
+        !kr_normalize_arg_wide(logW, KR_MAX_PATH)) {
+      printf("Error: failed to convert/normalize --log path\n");
+      return 1;
+    }
+    // 日志不能落在会被改名/删除的目录里(tmp/app/staging)，否则切换后日志丢失；
+    // 也不能与目标 exe 同路径，避免覆盖可执行文件。
+    if (_wcsicmp(logW, p.exe_path) == 0 ||
+        kr_is_same_or_ancestor(p.app_dir, logW) ||
+        kr_is_same_or_ancestor(p.staging_dir, logW) ||
+        (p.has_tmp_dir && kr_is_same_or_ancestor(p.tmp_dir, logW))) {
+      printf("Error: --log path conflicts with app/staging/tmp/exe: %s\n",
+             logUtf8);
+      return 1;
+    }
+    kr_ensure_parent_dir_wide(logW);
+    hLog = CreateFileW(
+        logW, FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hLog == INVALID_HANDLE_VALUE) {
+      DWORD err = GetLastError();
+      printf("Error: failed to open log file (error=%lu): %s\n", err, logUtf8);
+      return 1;
+    }
+  }
+
+  // --wait-timeout 非法(空/非数字/超范围/过长)告警并按默认 30
+  if (hasTimeout) {
+    DWORD timeoutVal = 0;
+    if (timeoutTooLong || !kr_parse_positive_dword(timeoutStr, &timeoutVal) ||
+        timeoutVal < 1 || timeoutVal > 3600) {
+      kr_log(hLog, 1, "invalid --wait-timeout '%s', using default 30",
+             timeoutTooLong ? "<empty or too long>" : timeoutStr);
+      p.wait_timeout = 30;
+    } else {
+      p.wait_timeout = (int)timeoutVal;
+    }
+  }
+
+  if (wcslen(p.app_dir) + 32 >= KR_MAX_PATH) {
+    return kr_cli_fail(hLog, "--app-dir path too long");
+  }
+
+  // --path 必须是存在的普通文件
+  DWORD attr = 0;
+  int qres = kr_query_attrs(p.exe_path, &attr);
+  if (qres != 1) {
+    if (qres < 0) {
+      return kr_cli_fail(hLog, "cannot access --path file: %s",
+                          p.exe_path_utf8);
+    }
+    return kr_cli_fail(hLog, "Process file does not exist: %s",
+                        p.exe_path_utf8);
+  }
+  if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+    return kr_cli_fail(hLog, "--path is a directory, not a file: %s",
+                        p.exe_path_utf8);
+  }
+
+  // --staging-dir 必须存在且是目录
+  qres = kr_query_attrs(p.staging_dir, &attr);
+  if (qres != 1) {
+    if (qres < 0) {
+      return kr_cli_fail(hLog, "cannot access --staging-dir: %s",
+                          p.staging_dir_utf8);
+    }
+    return kr_cli_fail(hLog, "staging dir does not exist: %s",
+                        p.staging_dir_utf8);
+  }
+  if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    return kr_cli_fail(hLog, "--staging-dir is not a directory: %s",
+                        p.staging_dir_utf8);
+  }
+
+  // --app-dir 允许不存在，但存在时必须是目录，访问失败要明确报错
+  qres = kr_query_attrs(p.app_dir, &attr);
+  if (qres < 0) {
+    return kr_cli_fail(hLog, "cannot access --app-dir: %s", p.app_dir_utf8);
+  }
+  if (qres == 1 && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    return kr_cli_fail(hLog, "--app-dir exists but is not a directory: %s",
+                        p.app_dir_utf8);
+  }
+
+  // ===== 防呆：路径重叠/同卷/重解析点 校验 =====
+  // app-dir 不能是盘根/UNC共享根；不能包含 --path(exe 在 app 内会被改名挪走)
+  if (kr_is_root_wide(p.app_dir)) {
+    return kr_cli_fail(hLog, "--app-dir must not be a drive/UNC root: %s",
+                        p.app_dir_utf8);
+  }
+  if (kr_is_same_or_ancestor(p.app_dir, p.exe_path) ||
+      kr_is_same_or_ancestor(p.staging_dir, p.exe_path)) {
+    return kr_cli_fail(hLog,
+                        "--path must not be inside --app-dir/--staging-dir: %s",
+                        p.exe_path_utf8);
+  }
+  // staging 与 app 不能重叠(相等或互为祖先)
+  if (kr_is_same_or_ancestor(p.staging_dir, p.app_dir) ||
+      kr_is_same_or_ancestor(p.app_dir, p.staging_dir)) {
+    return kr_cli_fail(hLog, "--staging-dir overlaps with --app-dir: %s",
+                        p.staging_dir_utf8);
+  }
+  // staging 与 app 必须在同一卷(跨卷 MoveFile 会失败)
+  if (!kr_same_volume(p.staging_dir, p.app_dir)) {
+    return kr_cli_fail(
+        hLog, "--staging-dir and --app-dir must be on the same volume");
+  }
+
+  if (p.has_tmp_dir) {
+    qres = kr_query_attrs(p.tmp_dir, &attr);
+    if (qres < 0) {
+      return kr_cli_fail(hLog, "cannot access --tmp-dir: %s",
+                          p.tmp_dir_utf8);
+    }
+    if (qres == 1 && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+      return kr_cli_fail(hLog, "--tmp-dir exists but is not a directory: %s",
+                          p.tmp_dir_utf8);
+    }
+    // 防误删：tmp-dir 不能是盘根/UNC共享根，不能等于/包含 app-dir 或 exe，
+    // 也不能位于 app-dir 内。
+    // 注意：允许 tmp-dir 等于/包含 staging-dir——生产布局就是 bak/tmp 下放 bak/tmp/app，
+    // 切换时 staging 已改名移出 tmp，之后清理 tmp 不会影响新 app。
+    if (kr_is_root_wide(p.tmp_dir) ||
+        kr_is_same_or_ancestor(p.tmp_dir, p.app_dir) ||
+        kr_is_same_or_ancestor(p.tmp_dir, p.exe_path) ||
+        kr_is_same_or_ancestor(p.app_dir, p.tmp_dir) ||
+        kr_is_same_or_ancestor(p.staging_dir, p.tmp_dir)) {
+      return kr_cli_fail(
+          hLog, "--tmp-dir is unsafe (root or overlaps app/staging/exe): %s",
+          p.tmp_dir_utf8);
+    }
+    // tmp-dir 包含 staging 时，只允许它是 staging 的直接父目录(生产布局 bak/tmp/app)；
+    // 防止误传成 bak 之类的祖父目录把整个备份目录递归删掉
+    if (kr_is_same_or_ancestor(p.tmp_dir, p.staging_dir)) {
+      WCHAR stagingParent[KR_MAX_PATH];
+      kr_get_parent_dir_wide(p.staging_dir, stagingParent, KR_MAX_PATH);
+      if (_wcsicmp(p.tmp_dir, stagingParent) != 0) {
+        return kr_cli_fail(
+            hLog, "--tmp-dir must be the direct parent of --staging-dir: %s",
+            p.tmp_dir_utf8);
+      }
+    }
+    // tmp-dir 与 app-dir 在不同卷时，文本前缀比较无法识别 UNC/盘符别名，
+    // 可能把包含 app 的目录误当无关目录删掉；生产布局同在安装卷，直接拒绝跨卷
+    if (!kr_same_volume(p.tmp_dir, p.app_dir)) {
+      return kr_cli_fail(
+          hLog, "--tmp-dir must be on the same volume as --app-dir");
+    }
+  }
+
+  // 防范 PID 指向自身：超时强杀会杀掉 spcmd 自己导致整个流程半途而废
+  if (p.pid == GetCurrentProcessId()) {
+    return kr_cli_fail(
+        hLog, "--pid must not be the kill_restart process itself (%lu)", p.pid);
+  }
+
+  // 工作目录不能位于会被改名/删除的 app/staging/tmp 目录内
+  if (p.has_work_dir &&
+      (kr_is_same_or_ancestor(p.app_dir, p.work_dir) ||
+       kr_is_same_or_ancestor(p.staging_dir, p.work_dir) ||
+       (p.has_tmp_dir && kr_is_same_or_ancestor(p.tmp_dir, p.work_dir)))) {
+    return kr_cli_fail(
+        hLog,
+        "--workdir must not be inside --app-dir/--staging-dir/--tmp-dir: %s",
+        p.work_dir_utf8);
+  }
+
+  // 同一 app 目录只允许一个 kill_restart 在跑：并发执行会互相改名/清理破坏现场。
+  // 用局部互斥锁(按 app 目录名 hash)，先到先得；拿不到锁直接失败退出。
+  WCHAR mutexName[64];
+  kr_mutex_name(p.app_dir, mutexName, sizeof(mutexName) / sizeof(mutexName[0]));
+  HANDLE hMutex = CreateMutexW(NULL, FALSE, mutexName);
+  if (hMutex == NULL) {
+    DWORD err = GetLastError();
+    return kr_cli_fail(hLog, "failed to create mutex (error=%lu)", err);
+  }
+  DWORD waitRes = WaitForSingleObject(hMutex, 0);
+  if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_ABANDONED) {
+    CloseHandle(hMutex);
+    return kr_cli_fail(
+        hLog, "another kill_restart is running for this app dir: %s",
+        p.app_dir_utf8);
+  }
+
+  int code = kr_run(&p, hLog);
+  // WAIT_OBJECT_0 与 WAIT_ABANDONED 都表示已持有 mutex，必须释放
+  ReleaseMutex(hMutex);
+  CloseHandle(hMutex);
+  if (hLog != INVALID_HANDLE_VALUE) {
+    CloseHandle(hLog);
+  }
+  return code;
 }
 
 // H4补充修复：将UTF-8参数转为宽字符并弹出Unicode消息框，

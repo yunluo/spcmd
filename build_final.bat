@@ -46,7 +46,7 @@ if errorlevel 1 (
 set RESOBJ=build\spcmd.res
 :build_x86
 
-gcc-xp -Wall -Wextra -std=c99 -m32 -mwindows -Os -D_WIN32_WINNT=0x0501 -DWINVER=0x0501 -D_WIN32_IE=0x0500 -s -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fdata-sections -ffunction-sections -Wl,--gc-sections -Wl,--strip-all -static src\spcmd.c src\ini.c %RESOBJ% -o build\spcmd.exe -lgdi32 -luser32 -lshell32 -lole32 -lshlwapi -lws2_32
+gcc-xp -Wall -Wextra -std=c99 -g0 -m32 -mwindows -Os -D_WIN32_WINNT=0x0501 -DWINVER=0x0501 -D_WIN32_IE=0x0500 -s -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fdata-sections -ffunction-sections -Wl,--gc-sections -Wl,--strip-all -static src\spcmd.c src\ini.c %RESOBJ% -o build\spcmd.exe -lgdi32 -luser32 -lshell32 -lole32 -lshlwapi -lws2_32 -lpsapi
 if %errorlevel% neq 0 (
     echo.
     echo Error: 32-bit compilation failed!
@@ -77,7 +77,7 @@ if errorlevel 1 (
 set RESOBJ64=build\spcmd64.res
 :build_x64
 
-x86_64-w64-mingw32-gcc -Wall -Wextra -std=c99 -mwindows -Os -D_WIN32_WINNT=0x0501 -DWINVER=0x0501 -D_WIN32_IE=0x0500 -s -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fdata-sections -ffunction-sections -Wl,--gc-sections -Wl,--strip-all -static src\spcmd.c src\ini.c %RESOBJ64% -o build\spcmd64.exe -lgdi32 -luser32 -lshell32 -lole32 -lshlwapi -lws2_32
+x86_64-w64-mingw32-gcc -Wall -Wextra -std=c99 -g0 -mwindows -Os -D_WIN32_WINNT=0x0501 -DWINVER=0x0501 -D_WIN32_IE=0x0500 -s -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fdata-sections -ffunction-sections -Wl,--gc-sections -Wl,--strip-all -static src\spcmd.c src\ini.c %RESOBJ64% -o build\spcmd64.exe -lgdi32 -luser32 -lshell32 -lole32 -lshlwapi -lws2_32 -lpsapi
 if %errorlevel% neq 0 (
     echo.
     echo Error: 64-bit compilation failed!
