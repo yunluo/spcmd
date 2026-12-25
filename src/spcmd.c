@@ -25,6 +25,7 @@
 #define COBJMACROS
 #define INITGUID
 #define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STBIW_WINDOWS_UTF8
 
 //==============================================================================
 // 头文件包含
@@ -40,6 +41,8 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
+#include <knownfolders.h>
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -71,9 +74,6 @@
 //==============================================================================
 // 常量定义
 //==============================================================================
-// 开机自启目录 GUID (Windows Vista+)
-static const GUID FOLDERID_CommonStartup = {0x82A5EA35, 0xD9CD, 0x47C5, {0x96, 0x29, 0xE1, 0x5D, 0x2F, 0x71, 0x4E, 0x6E}};
-static const GUID FOLDERID_Startup = {0xB97D20BB, 0xF46A, 0x4C97, {0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54}};
 
 //==============================================================================
 // 结构体定义
@@ -90,6 +90,7 @@ typedef struct {
 typedef struct {
   ParamDefinition *params; // 参数定义数组
   int param_count;         // 参数数量
+  BOOL parse_error;        // 是否出现未知参数
 } ParamContext;
 
 // 进程ID列表结构体
@@ -161,6 +162,7 @@ void free_param_context(ParamContext *context);
 BOOL IsRunAsAdmin();
 BOOL ElevatePrivileges(int argc, char *argv[]);
 BOOL GetStartupPath(BOOL forAllUsers, char *path, int pathSize);
+BOOL GetStartupPathW(BOOL forAllUsers, WCHAR *path, int pathSize);
 BOOL GetWindowsVersionSafe(DWORD *major, DWORD *minor);
 char *resolve_system_variables(const char *input);
 void cmd_getenv(int argc, char *argv[]);
@@ -280,6 +282,237 @@ static int safe_strtoi(const char *str, int min_val, int max_val, int default_va
 }
 
 //==============================================================================
+// UTF-8 与 UTF-16 转换辅助（命令行参数统一为 UTF-8，Win32 W API 需要 UTF-16）
+// 返回堆内存，调用方负责 free；失败返回 NULL
+//==============================================================================
+static wchar_t *u8_to_w(const char *s) {
+  if (!s)
+    return NULL;
+  int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+  if (n <= 0)
+    return NULL;
+  wchar_t *w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+  if (!w)
+    return NULL;
+  MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+  return w;
+}
+
+static char *w_to_u8(const wchar_t *s) {
+  if (!s)
+    return NULL;
+  int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
+  if (n <= 0)
+    return NULL;
+  char *u = (char *)malloc((size_t)n);
+  if (!u)
+    return NULL;
+  WideCharToMultiByte(CP_UTF8, 0, s, -1, u, n, NULL, NULL);
+  return u;
+}
+
+// 读取整个文件并按 UTF-8 返回（无 BOM 的 ANSI 文件转成 UTF-8；失败返回 NULL）
+static char *read_file_utf8(const char *path, size_t *out_len, BOOL *had_bom) {
+  if (out_len)
+    *out_len = 0;
+  if (had_bom)
+    *had_bom = FALSE;
+
+  WCHAR *wpath = u8_to_w(path);
+  if (!wpath)
+    return NULL;
+  HANDLE hFile = CreateFileW(wpath, GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  free(wpath);
+  if (hFile == INVALID_HANDLE_VALUE)
+    return NULL;
+
+  LARGE_INTEGER fsize;
+  if (!GetFileSizeEx(hFile, &fsize) || fsize.QuadPart < 0 ||
+      fsize.QuadPart > 64 * 1024 * 1024) {
+    CloseHandle(hFile);
+    return NULL;
+  }
+  size_t size = (size_t)fsize.QuadPart;
+  char *raw = (char *)malloc(size + 1);
+  if (!raw) {
+    CloseHandle(hFile);
+    return NULL;
+  }
+  DWORD total = 0;
+  while (total < size) {
+    DWORD got = 0;
+    if (!ReadFile(hFile, raw + total, (DWORD)(size - total), &got, NULL) ||
+        got == 0) {
+      free(raw);
+      CloseHandle(hFile);
+      return NULL;
+    }
+    total += got;
+  }
+  CloseHandle(hFile);
+  raw[size] = '\0';
+
+  if (size >= 3 && (unsigned char)raw[0] == 0xEF &&
+      (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
+    if (had_bom)
+      *had_bom = TRUE;
+    if (out_len)
+      *out_len = size;
+    return raw; // 保留 BOM 供 ini_parse_string 识别
+  }
+
+  // 无 BOM：先判断是否已是合法 UTF-8，否则按系统 ANSI 代码页转为 UTF-8
+  int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw,
+                                 (int)size, NULL, 0);
+  if (wlen > 0) {
+    if (out_len)
+      *out_len = size;
+    return raw;
+  }
+  int ansiWlen = MultiByteToWideChar(CP_ACP, 0, raw, (int)size, NULL, 0);
+  if (ansiWlen <= 0) {
+    free(raw);
+    return NULL;
+  }
+  WCHAR *wbuf = (WCHAR *)malloc((size_t)ansiWlen * sizeof(WCHAR));
+  if (!wbuf) {
+    free(raw);
+    return NULL;
+  }
+  MultiByteToWideChar(CP_ACP, 0, raw, (int)size, wbuf, ansiWlen);
+  int u8len = WideCharToMultiByte(CP_UTF8, 0, wbuf, ansiWlen, NULL, 0, NULL,
+                                  NULL);
+  if (u8len < 0) {
+    free(raw);
+    free(wbuf);
+    return NULL;
+  }
+  char *u8 = (char *)malloc((size_t)u8len + 1);
+  if (!u8) {
+    free(raw);
+    free(wbuf);
+    return NULL;
+  }
+  WideCharToMultiByte(CP_UTF8, 0, wbuf, ansiWlen, u8, u8len, NULL, NULL);
+  free(raw);
+  free(wbuf);
+  u8[u8len] = '\0';
+  if (out_len)
+    *out_len = (size_t)u8len;
+  return u8;
+}
+
+// 以 UTF-8 写入整个文件（可选 BOM）
+static BOOL write_file_utf8(const char *path, const char *data, size_t len,
+                            BOOL with_bom) {
+  WCHAR *wpath = u8_to_w(path);
+  if (!wpath)
+    return FALSE;
+  HANDLE hFile = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+  free(wpath);
+  if (hFile == INVALID_HANDLE_VALUE)
+    return FALSE;
+
+  DWORD written = 0;
+  BOOL ok = TRUE;
+  if (with_bom) {
+    unsigned char bom[] = {0xEF, 0xBB, 0xBF};
+    if (!WriteFile(hFile, bom, 3, &written, NULL) || written != 3)
+      ok = FALSE;
+  }
+  if (ok && len > 0) {
+    if (!WriteFile(hFile, data, (DWORD)len, &written, NULL) ||
+        written != (DWORD)len)
+      ok = FALSE;
+  }
+  if (!CloseHandle(hFile))
+    ok = FALSE;
+  return ok;
+}
+
+// 命令处理函数为 void，失败时置 1；handle_command 统一作为退出码返回
+static int g_cmd_rc = 0;
+
+// 文件是否存在（UTF-8 路径，内部 W API，避免中文路径误判）
+static BOOL file_exists_u8(const char *path) {
+  if (!path || !*path)
+    return FALSE;
+  WCHAR *w = u8_to_w(path);
+  if (!w)
+    return FALSE;
+  BOOL exists = GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+  free(w);
+  return exists;
+}
+
+// 启动一个外部命令（窗口 on-click / 托盘菜单用）：
+// .bat/.cmd 需要经 cmd.exe /c 执行，其余直接用 CreateProcessW；
+// 命令文本来自本进程命令行，调用方已决定要执行它
+static BOOL launch_shell_command_utf8(const char *command, BOOL hidden) {
+  if (!command || !*command)
+    return FALSE;
+
+  // 提取首个 token（支持带引号路径）判断是否为批处理
+  const char *p = command;
+  while (*p == ' ' || *p == '\t')
+    p++;
+  const char *tok_start = p;
+  if (*p == '"') {
+    tok_start = p + 1;
+    p++;
+    while (*p && *p != '"')
+      p++;
+  } else {
+    while (*p && *p != ' ' && *p != '\t')
+      p++;
+  }
+  size_t tok_len = (size_t)(p - tok_start);
+  BOOL is_batch = (tok_len >= 4 &&
+                   _strnicmp(tok_start + tok_len - 4, ".bat", 4) == 0) ||
+                  (tok_len >= 4 &&
+                   _strnicmp(tok_start + tok_len - 4, ".cmd", 4) == 0);
+
+  WCHAR *cmdW = u8_to_w(command);
+  if (!cmdW)
+    return FALSE;
+
+  WCHAR cmdLine[4096];
+  if (is_batch) {
+    // /d /s /c ""<command>"：/s 会去掉最外层引号，command 原样交给 cmd 解析，
+    // 兼容带引号路径与参数
+    if (_snwprintf(cmdLine, 4095, L"cmd.exe /d /s /c \"\"%ls\"", cmdW) < 0) {
+      free(cmdW);
+      return FALSE;
+    }
+  } else {
+    wcsncpy(cmdLine, cmdW, 4095);
+    cmdLine[4095] = L'\0';
+  }
+  free(cmdW);
+
+  STARTUPINFOW si = {0};
+  PROCESS_INFORMATION pi = {0};
+  si.cb = sizeof(si);
+  DWORD flags = 0;
+  if (hidden) {
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    flags = CREATE_NO_WINDOW;
+  }
+
+  BOOL ok = CreateProcessW(NULL, cmdLine, NULL, NULL, FALSE, flags, NULL, NULL,
+                           &si, &pi);
+  if (ok) {
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+  }
+  return ok;
+}
+
+//==============================================================================
 // 安全校验辅助函数 - H1修复：防止system()命令注入
 //==============================================================================
 
@@ -297,34 +530,31 @@ static BOOL contains_cmd_metachar(const char *s) {
   return FALSE;
 }
 
-// 校验 HH:MM 时间格式（供 schtasks /st 使用）
+// 校验 HH:MM / H:MM 时间格式（供 schtasks /st 使用）
 static BOOL is_valid_hhmm(const char *s) {
   if (!s)
     return FALSE;
   size_t len = strlen(s);
-  if (len < 3 || len > 5) // H:MM 或 HH:MM
+  if (len != 4 && len != 5) // H:MM 或 HH:MM
     return FALSE;
-  int colon = -1;
+  size_t colon = (len == 4) ? 1 : 2;
+  if (s[colon] != ':')
+    return FALSE;
   for (size_t i = 0; i < len; i++) {
-    if (s[i] == ':') {
-      if (colon != -1)
-        return FALSE;
-      colon = (int)i;
-    } else if (s[i] < '0' || s[i] > '9') {
+    if (i == colon)
+      continue;
+    if (s[i] < '0' || s[i] > '9')
       return FALSE;
-    }
   }
-  if (colon <= 0 || colon == (int)len - 1)
-    return FALSE;
   int h = 0, m = 0;
-  for (int i = 0; i < colon; i++)
+  for (size_t i = 0; i < colon; i++)
     h = h * 10 + (s[i] - '0');
   for (size_t i = colon + 1; i < len; i++)
     m = m * 10 + (s[i] - '0');
   return h <= 23 && m <= 59;
 }
 
-// 校验 YYYY-MM-DD 日期格式（供 schtasks /sd 使用）
+// 校验 YYYY-MM-DD 日期格式及合法日历日期（供 schtasks /sd 使用）
 static BOOL is_valid_yyyymmdd(const char *s) {
   if (!s)
     return FALSE;
@@ -338,7 +568,18 @@ static BOOL is_valid_yyyymmdd(const char *s) {
       return FALSE;
     }
   }
-  return TRUE;
+  int y = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 +
+          (s[3] - '0');
+  int m = (s[5] - '0') * 10 + (s[6] - '0');
+  int d = (s[8] - '0') * 10 + (s[9] - '0');
+  if (m < 1 || m > 12)
+    return FALSE;
+  static const int mdays[] = {31, 28, 31, 30, 31, 30,
+                              31, 31, 30, 31, 30, 31};
+  int maxd = mdays[m - 1];
+  if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0))
+    maxd = 29;
+  return d >= 1 && d <= maxd;
 }
 
 //==============================================================================
@@ -503,11 +744,13 @@ int handle_command(int argc, char *argv[]) {
     if (strcmp(command_table[i].name, command_name) == 0) {
       command_found = TRUE;
 
-      // 带返回值的命令取其退出码；常规命令调用后固定成功
+      // 带返回值的命令取其退出码；常规命令失败时通过 g_cmd_rc 上报
       if (command_table[i].returns_value) {
         command_result = command_table[i].fn.handler_ret(argc, resolved_argv);
       } else {
+        g_cmd_rc = 0;
         command_table[i].fn.handler(argc, resolved_argv);
+        command_result = g_cmd_rc;
       }
 
       break;
@@ -568,6 +811,7 @@ void cmd_screenshot(int argc, char *argv[]) {
   HDC hScreenDC = GetDC(NULL);
   if (hScreenDC == NULL) {
     printf("Error: Unable to get screen device context\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -580,6 +824,7 @@ void cmd_screenshot(int argc, char *argv[]) {
   if (hMemoryDC == NULL) {
     printf("Error: Unable to create memory device context\n");
     ReleaseDC(NULL, hScreenDC);
+    g_cmd_rc = 1;
     return;
   }
 
@@ -590,6 +835,7 @@ void cmd_screenshot(int argc, char *argv[]) {
     printf("Error: Unable to create bitmap\n");
     DeleteDC(hMemoryDC);
     ReleaseDC(NULL, hScreenDC);
+    g_cmd_rc = 1;
     return;
   }
 
@@ -608,9 +854,12 @@ void cmd_screenshot(int argc, char *argv[]) {
     if (!BitBlt(hMemoryDC, 0, 0, screenWidth, screenHeight, hScreenDC, 0, 0,
                 rasterOp)) {
       printf("Error: BitBlt failed (error=%lu)\n", GetLastError());
+      // 先把旧位图选回内存DC，否则 hBitmap 仍被选中，DeleteObject 会失败泄漏
+      SelectObject(hMemoryDC, hOldBitmap);
       DeleteObject(hBitmap);
       DeleteDC(hMemoryDC);
       ReleaseDC(NULL, hScreenDC);
+      g_cmd_rc = 1;
       return;
     }
   }
@@ -640,11 +889,20 @@ void cmd_screenshot(int argc, char *argv[]) {
     DeleteObject(hBitmap);
     DeleteDC(hMemoryDC);
     ReleaseDC(NULL, hScreenDC);
+    g_cmd_rc = 1;
     return;
   }
 
   // 解析参数
   parse_parameters(context, argc, argv, 2);
+  if (context->parse_error) {
+    free_param_context(context);
+    DeleteObject(hBitmap);
+    DeleteDC(hMemoryDC);
+    ReleaseDC(NULL, hScreenDC);
+    g_cmd_rc = 1;
+    return;
+  }
 
   // 获取参数值
   const char *save_value = get_param_value(context, "save");
@@ -705,6 +963,7 @@ void cmd_screenshot(int argc, char *argv[]) {
       DeleteObject(hBitmap);
       DeleteDC(hMemoryDC);
       ReleaseDC(NULL, hScreenDC);
+      g_cmd_rc = 1;
       return;
     }
     char *lpbitmap = (char *)GlobalLock(hDIB);
@@ -714,6 +973,7 @@ void cmd_screenshot(int argc, char *argv[]) {
       DeleteObject(hBitmap);
       DeleteDC(hMemoryDC);
       ReleaseDC(NULL, hScreenDC);
+      g_cmd_rc = 1;
       return;
     }
 
@@ -729,6 +989,7 @@ void cmd_screenshot(int argc, char *argv[]) {
       DeleteObject(hBitmap);
       DeleteDC(hMemoryDC);
       ReleaseDC(NULL, hScreenDC);
+      g_cmd_rc = 1;
       return;
     }
 
@@ -752,6 +1013,7 @@ void cmd_screenshot(int argc, char *argv[]) {
       DeleteObject(hBitmap);
       DeleteDC(hMemoryDC);
       ReleaseDC(NULL, hScreenDC);
+      g_cmd_rc = 1;
       return;
     }
     int result =
@@ -760,8 +1022,8 @@ void cmd_screenshot(int argc, char *argv[]) {
 
     if (result) {
       // Read the saved file and encode it to base64
-      HANDLE hFile = CreateFile(temp_filename, GENERIC_READ, 0, NULL,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+      HANDLE hFile = CreateFileA(temp_filename, GENERIC_READ, 0, NULL,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
       if (hFile != INVALID_HANDLE_VALUE) {
         DWORD file_size = GetFileSize(hFile, NULL);
         if (file_size != INVALID_FILE_SIZE) {
@@ -788,14 +1050,16 @@ void cmd_screenshot(int argc, char *argv[]) {
       } else {
         // 临时文件创建失败
         printf("Error: Failed to create temporary file %s\n", temp_filename);
+        g_cmd_rc = 1;
       }
 
       // Delete the temporary file
-      DeleteFile(temp_filename);
+      DeleteFileA(temp_filename);
     } else {
       // save_bitmap_as_format失败
       printf("Error: Failed to save bitmap as format\n");
-      DeleteFile(temp_filename); // L11修复：失败路径同样清理临时文件
+      DeleteFileA(temp_filename); // L11修复：失败路径同样清理临时文件
+      g_cmd_rc = 1;
     }
   } else {
     // Save bitmap in the specified format
@@ -826,14 +1090,29 @@ void cmd_screenshot(int argc, char *argv[]) {
     }
 
     // Use the new helper function to save the bitmap
-    save_bitmap_as_format(hBitmap, hScreenDC, filename, format, quality,
-                          FALSE); // 正常模式，输出日志
+    if (!save_bitmap_as_format(hBitmap, hScreenDC, filename, format, quality,
+                               FALSE)) {
+      g_cmd_rc = 1;
+    }
   }
 
   // Clean up resources
   DeleteObject(hBitmap);
   DeleteDC(hMemoryDC);
   ReleaseDC(NULL, hScreenDC);
+}
+
+// 校验快捷方式名称只能是单个文件名（禁止路径分隔符/穿越），防止写出目标目录
+static BOOL is_valid_entry_name(const char *name) {
+  if (!name || name[0] == '\0')
+    return FALSE;
+  if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+    return FALSE;
+  for (const char *p = name; *p; p++) {
+    if (*p == '\\' || *p == '/' || *p == ':' || (unsigned char)*p < 0x20)
+      return FALSE;
+  }
+  return TRUE;
 }
 
 void cmd_shortcut(int argc, char *argv[]) {
@@ -872,12 +1151,17 @@ void cmd_shortcut(int argc, char *argv[]) {
     } else if (strncmp(argv[i], "--workdir=", 10) == 0) {
       strncpy(workingDir, argv[i] + 10, MAX_PATH - 1);
       workingDir[MAX_PATH - 1] = '\0';
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      g_cmd_rc = 1;
+      return;
     }
   }
 
   // Check required parameters
-  if (!hasTarget) {
+  if (!hasTarget || targetPath[0] == '\0') {
     printf("Error: Target program path must be specified (--target=path)\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -889,6 +1173,7 @@ void cmd_shortcut(int argc, char *argv[]) {
       shortcutName[MAX_PATH - 1] = '\0';
     } else {
       strncpy(shortcutName, targetPath, MAX_PATH - 1);
+      shortcutName[MAX_PATH - 1] = '\0';
     }
 
     // Remove extension
@@ -898,115 +1183,137 @@ void cmd_shortcut(int argc, char *argv[]) {
     }
   }
 
-  // Add .lnk extension
-  char finalName[MAX_PATH];
-  snprintf(finalName, MAX_PATH, "%s.lnk", shortcutName);
-
-  // Get desktop path
-  char desktopPath[MAX_PATH];
-  HRESULT hr = SHGetFolderPathA(NULL, CSIDL_DESKTOPDIRECTORY, NULL,
-                                SHGFP_TYPE_CURRENT, desktopPath);
-   if (FAILED(hr)) {
-     printf("Error: Unable to get desktop path (hr=0x%08lX)\n", (unsigned long)hr);
-     return;
-   }
-
-  // Construct shortcut full path
-  char shortcutPath[MAX_PATH];
-  snprintf(shortcutPath, MAX_PATH, "%s\\%s", desktopPath, finalName);
-
-   // Create shortcut
-  HRESULT hres = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-  if (FAILED(hres)) {
-    printf("Error: Failed to initialize COM (hr=0x%08lX)\n", (unsigned long)hres);
+  if (!is_valid_entry_name(shortcutName)) {
+    printf("Error: Invalid shortcut name: %s\n", shortcutName);
+    g_cmd_rc = 1;
     return;
   }
 
-  IShellLinkA *pShellLink = NULL;
-  hres = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
-                          &IID_IShellLinkA, (LPVOID *)&pShellLink);
+  // Add .lnk extension (avoid duplicating if caller already supplied it)
+  char finalName[MAX_PATH];
+  if (strlen(shortcutName) >= 4 &&
+      _strnicmp(shortcutName + strlen(shortcutName) - 4, ".lnk", 4) == 0)
+    snprintf(finalName, MAX_PATH, "%s", shortcutName);
+  else
+    snprintf(finalName, MAX_PATH, "%s.lnk", shortcutName);
 
-   if (FAILED(hres)) {
-     printf("Error: Unable to create ShellLink object (hr=0x%08lX)\n", (unsigned long)hres);
-     CoUninitialize();
-     return;
-   }
-
-  if (SUCCEEDED(hres)) {
-    // Set target path
-    IShellLinkA_SetPath(pShellLink, targetPath);
-
-    // Set working directory
-    if (strlen(workingDir) > 0) {
-      IShellLinkA_SetWorkingDirectory(pShellLink, workingDir);
-    } else {
-      // Use target file directory as working directory
-      char targetDir[MAX_PATH];
-      strncpy(targetDir, targetPath, MAX_PATH - 1);
-      targetDir[MAX_PATH - 1] = '\0';
-      char *lastSlash = strrchr(targetDir, '\\');
-      if (lastSlash != NULL) {
-        *lastSlash = '\0';
-        IShellLinkA_SetWorkingDirectory(pShellLink, targetDir);
-      }
-    }
-
-    // Set description
-    if (strlen(description) > 0) {
-      IShellLinkA_SetDescription(pShellLink, description);
-    }
-
-    // Set icon
-    if (strlen(iconPath) > 0) {
-      IShellLinkA_SetIconLocation(pShellLink, iconPath, 0);
-    } else {
-      IShellLinkA_SetIconLocation(pShellLink, targetPath, 0);
-    }
-
-    // Save shortcut
-    IPersistFile *pPersistFile = NULL;
-    hres = IShellLinkA_QueryInterface(pShellLink, &IID_IPersistFile,
-                                      (LPVOID *)&pPersistFile);
-
-    if (SUCCEEDED(hres)) {
-      // Convert to wide character for IPersistFile::Save
-      WCHAR wsz[MAX_PATH];
-      int wideLen = MultiByteToWideChar(CP_UTF8, 0, shortcutPath, -1, wsz, MAX_PATH);
-      if (wideLen == 0) {
-        printf("Error: Failed to convert path to Unicode (error=%lu)\n", GetLastError());
-        IPersistFile_Release(pPersistFile);
-        IShellLinkA_Release(pShellLink);
-        CoUninitialize();
-        return;
-      }
-
-      hres = IPersistFile_Save(pPersistFile, wsz, TRUE);
-
-      if (SUCCEEDED(hres)) {
-        printf("Shortcut created: %s\n", shortcutPath);
-      } else {
-        printf("Error: Unable to save shortcut to %s (hr=0x%08lX)\n", shortcutPath, (unsigned long)hres);
-      }
-
-      IPersistFile_Release(pPersistFile);
-    } else {
-      printf("Error: Unable to get IPersistFile interface (hr=0x%08lX)\n", (unsigned long)hres);
-    }
-
-    IShellLinkA_Release(pShellLink);
-  } else {
-    printf("Error: Unable to create shortcut object (hr=0x%08lX)\n", (unsigned long)hres);
+  // Get desktop path (wide)
+  WCHAR desktopPathW[MAX_PATH];
+  HRESULT hr = SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL,
+                                SHGFP_TYPE_CURRENT, desktopPathW);
+  if (FAILED(hr)) {
+    printf("Error: Unable to get desktop path (hr=0x%08lX)\n", (unsigned long)hr);
+    g_cmd_rc = 1;
+    return;
   }
 
-  CoUninitialize();
+  char *desktopPath = w_to_u8(desktopPathW);
+  WCHAR *finalNameW = u8_to_w(finalName);
+  WCHAR *targetW = u8_to_w(targetPath);
+  WCHAR *workDirW = workingDir[0] ? u8_to_w(workingDir) : NULL;
+  WCHAR *descW = description[0] ? u8_to_w(description) : NULL;
+  WCHAR *iconW = iconPath[0] ? u8_to_w(iconPath) : NULL;
+  WCHAR shortcutPathW[MAX_PATH];
+  if (!desktopPath || !finalNameW || !targetW ||
+      _snwprintf(shortcutPathW, MAX_PATH - 1, L"%ls\\%ls", desktopPathW,
+                 finalNameW) < 0) {
+    printf("Error: Failed to build shortcut path\n");
+    free(desktopPath);
+    free(finalNameW);
+    free(targetW);
+    free(workDirW);
+    free(descW);
+    free(iconW);
+    g_cmd_rc = 1;
+    return;
+  }
+  shortcutPathW[MAX_PATH - 1] = L'\0';
+  char *shortcutPath = w_to_u8(shortcutPathW);
+
+  // Create shortcut
+  HRESULT hres = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  if (FAILED(hres)) {
+    printf("Error: Failed to initialize COM (hr=0x%08lX)\n", (unsigned long)hres);
+    g_cmd_rc = 1;
+    goto cleanup_shortcut;
+  }
+
+  {
+    IShellLinkW *pShellLink = NULL;
+    hres = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                            &IID_IShellLinkW, (LPVOID *)&pShellLink);
+    if (FAILED(hres)) {
+      printf("Error: Unable to create ShellLink object (hr=0x%08lX)\n",
+             (unsigned long)hres);
+      g_cmd_rc = 1;
+    } else {
+      // Set target path
+      IShellLinkW_SetPath(pShellLink, targetW);
+
+      // Set working directory
+      if (workDirW) {
+        IShellLinkW_SetWorkingDirectory(pShellLink, workDirW);
+      } else {
+        // Use target file directory as working directory
+        WCHAR targetDir[MAX_PATH];
+        wcsncpy(targetDir, targetW, MAX_PATH - 1);
+        targetDir[MAX_PATH - 1] = L'\0';
+        WCHAR *lastSlash = wcsrchr(targetDir, L'\\');
+        if (lastSlash != NULL) {
+          *lastSlash = L'\0';
+          IShellLinkW_SetWorkingDirectory(pShellLink, targetDir);
+        }
+      }
+
+      // Set description
+      if (descW) {
+        IShellLinkW_SetDescription(pShellLink, descW);
+      }
+
+      // Set icon
+      IShellLinkW_SetIconLocation(pShellLink, iconW ? iconW : targetW, 0);
+
+      // Save shortcut
+      IPersistFile *pPersistFile = NULL;
+      hres = IShellLinkW_QueryInterface(pShellLink, &IID_IPersistFile,
+                                        (LPVOID *)&pPersistFile);
+      if (SUCCEEDED(hres)) {
+        hres = IPersistFile_Save(pPersistFile, shortcutPathW, TRUE);
+        if (SUCCEEDED(hres)) {
+          printf("Shortcut created: %s\n", shortcutPath ? shortcutPath : "?");
+        } else {
+          printf("Error: Unable to save shortcut to %s (hr=0x%08lX)\n",
+                 shortcutPath ? shortcutPath : "?", (unsigned long)hres);
+          g_cmd_rc = 1;
+        }
+        IPersistFile_Release(pPersistFile);
+      } else {
+        printf("Error: Unable to get IPersistFile interface (hr=0x%08lX)\n",
+               (unsigned long)hres);
+        g_cmd_rc = 1;
+      }
+
+      IShellLinkW_Release(pShellLink);
+    }
+    CoUninitialize();
+  }
 
   // Refresh desktop to show the new shortcut icon
   SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+
+cleanup_shortcut:
+  free(desktopPath);
+  free(finalNameW);
+  free(targetW);
+  free(workDirW);
+  free(descW);
+  free(iconW);
+  free(shortcutPath);
 }
 
 // 检查启动目录中是否存在同名自启项
-static BOOL autorun_entry_exists(const char *path) {
-  DWORD attr = GetFileAttributesA(path);
+static BOOL autorun_entry_exists_w(const wchar_t *path) {
+  DWORD attr = GetFileAttributesW(path);
   return (attr != INVALID_FILE_ATTRIBUTES) &&
          !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
@@ -1047,13 +1354,23 @@ void cmd_autorun(int argc, char *argv[]) {
       workingDir[MAX_PATH - 1] = '\0';
     } else if (strcmp(argv[i], "--remove") == 0) {
       removeEntry = TRUE;
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      g_cmd_rc = 1;
+      return;
     }
   }
 
-  // Check required parameters
-  if (!hasTarget) {
+  // 创建需要 --target；移除允许仅用 --name（README 约定）
+  if (removeEntry) {
+    if (!hasTarget && entryName[0] == '\0') {
+      printf("Error: --name or --target is required with --remove\n");
+      g_cmd_rc = 1;
+      return;
+    }
+  } else if (!hasTarget || targetPath[0] == '\0') {
     printf("Error: Target program path must be specified (--target=path)\n");
-
+    g_cmd_rc = 1;
     return;
   }
 
@@ -1075,9 +1392,19 @@ void cmd_autorun(int argc, char *argv[]) {
     }
   }
 
-  // Add .lnk extension
+  if (!is_valid_entry_name(entryName)) {
+    printf("Error: Invalid autorun entry name: %s\n", entryName);
+    g_cmd_rc = 1;
+    return;
+  }
+
+  // Add .lnk extension (avoid duplicating if caller already supplied it)
   char finalName[MAX_PATH];
-  snprintf(finalName, MAX_PATH, "%s.lnk", entryName);
+  if (strlen(entryName) >= 4 &&
+      _strnicmp(entryName + strlen(entryName) - 4, ".lnk", 4) == 0)
+    snprintf(finalName, MAX_PATH, "%s", entryName);
+  else
+    snprintf(finalName, MAX_PATH, "%s.lnk", entryName);
 
   // 两边都检查：系统级与用户级开机自启目录（兼容XP/Vista/7/10/11）
   char systemStartupDir[MAX_PATH] = {0};
@@ -1087,6 +1414,7 @@ void cmd_autorun(int argc, char *argv[]) {
 
   if (!hasSystemDir && !hasUserDir) {
     printf("Error: Unable to get startup directory\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -1099,12 +1427,23 @@ void cmd_autorun(int argc, char *argv[]) {
     snprintf(userShortcut, MAX_PATH, "%s\\%s", userStartupDir, finalName);
   }
 
-  BOOL systemExists = hasSystemDir && autorun_entry_exists(systemShortcut);
-  BOOL userExists = hasUserDir && autorun_entry_exists(userShortcut);
+  WCHAR *systemShortcutW = hasSystemDir ? u8_to_w(systemShortcut) : NULL;
+  WCHAR *userShortcutW = hasUserDir ? u8_to_w(userShortcut) : NULL;
+  if ((hasSystemDir && !systemShortcutW) || (hasUserDir && !userShortcutW)) {
+    printf("Error: Failed to convert startup path to Unicode\n");
+    free(systemShortcutW);
+    free(userShortcutW);
+    g_cmd_rc = 1;
+    return;
+  }
+
+  BOOL systemExists =
+      systemShortcutW && autorun_entry_exists_w(systemShortcutW);
+  BOOL userExists = userShortcutW && autorun_entry_exists_w(userShortcutW);
 
   // 两边都存在同名项：去重，只保留系统级
   if (systemExists && userExists) {
-    if (DeleteFileA(userShortcut)) {
+    if (DeleteFileW(userShortcutW)) {
       printf("Duplicate autorun entry removed from user startup directory "
              "(keeping system entry): %s\n", entryName);
       userExists = FALSE;
@@ -1120,7 +1459,7 @@ void cmd_autorun(int argc, char *argv[]) {
     DWORD lastError = ERROR_FILE_NOT_FOUND;
 
     if (systemExists) {
-      if (DeleteFileA(systemShortcut)) {
+      if (DeleteFileW(systemShortcutW)) {
         printf("Autorun entry removed: %s\n", entryName);
         printf("From system startup directory\n");
         removed = TRUE;
@@ -1129,7 +1468,7 @@ void cmd_autorun(int argc, char *argv[]) {
       }
     }
     if (userExists) {
-      if (DeleteFileA(userShortcut)) {
+      if (DeleteFileW(userShortcutW)) {
         printf("Autorun entry removed: %s\n", entryName);
         printf("From user startup directory\n");
         removed = TRUE;
@@ -1146,6 +1485,7 @@ void cmd_autorun(int argc, char *argv[]) {
         printf("Error: Unable to remove autorun entry: %s (Error code: %lu)\n",
                entryName, lastError);
       }
+      g_cmd_rc = 1;
     }
   } else {
     // Add or update autorun entry (create shortcut)
@@ -1156,77 +1496,85 @@ void cmd_autorun(int argc, char *argv[]) {
     if (!isAdmin && systemExists) {
       printf("Autorun entry already exists in system startup directory, "
              "keeping system entry: %s\n", entryName);
+      free(systemShortcutW);
+      free(userShortcutW);
       return;
     }
 
     // 根据权限选择开机自启目录：管理员优先系统级
     BOOL useSystemStartup = FALSE;
     char shortcutPath[MAX_PATH] = {0};
+    WCHAR *shortcutPathW = NULL;
 
     if (isAdmin && hasSystemDir) {
       useSystemStartup = TRUE;
       snprintf(shortcutPath, MAX_PATH, "%s", systemShortcut);
+      shortcutPathW = systemShortcutW;
     } else {
       if (!hasUserDir) {
         printf("Error: Unable to get startup directory\n");
+        free(systemShortcutW);
+        free(userShortcutW);
+        g_cmd_rc = 1;
         return;
       }
       snprintf(shortcutPath, MAX_PATH, "%s", userShortcut);
+      shortcutPathW = userShortcutW;
+    }
+
+    WCHAR *targetW = u8_to_w(targetPath);
+    WCHAR *argumentsW = arguments[0] ? u8_to_w(arguments) : NULL;
+    WCHAR *workingDirW = workingDir[0] ? u8_to_w(workingDir) : NULL;
+    if (!targetW || (arguments[0] && !argumentsW) ||
+        (workingDir[0] && !workingDirW)) {
+      printf("Error: Failed to convert arguments to Unicode\n");
+      free(targetW);
+      free(argumentsW);
+      free(workingDirW);
+      free(systemShortcutW);
+      free(userShortcutW);
+      g_cmd_rc = 1;
+      return;
     }
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
-    IShellLinkA *pShellLink = NULL;
+    IShellLinkW *pShellLink = NULL;
     HRESULT hres =
         CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
-                         &IID_IShellLinkA, (LPVOID *)&pShellLink);
+                         &IID_IShellLinkW, (LPVOID *)&pShellLink);
 
     if (SUCCEEDED(hres)) {
       // Set target path
-      IShellLinkA_SetPath(pShellLink, targetPath);
+      IShellLinkW_SetPath(pShellLink, targetW);
 
       // Set working directory
-      if (strlen(workingDir) > 0) {
-        IShellLinkA_SetWorkingDirectory(pShellLink, workingDir);
+      if (workingDirW) {
+        IShellLinkW_SetWorkingDirectory(pShellLink, workingDirW);
       } else {
         // Use target file directory as working directory
-        char targetDir[MAX_PATH];
-        strncpy(targetDir, targetPath, MAX_PATH - 1);
-        targetDir[MAX_PATH - 1] = '\0';
-        char *lastSlash = strrchr(targetDir, '\\');
+        WCHAR targetDir[MAX_PATH];
+        wcsncpy(targetDir, targetW, MAX_PATH - 1);
+        targetDir[MAX_PATH - 1] = L'\0';
+        WCHAR *lastSlash = wcsrchr(targetDir, L'\\');
         if (lastSlash != NULL) {
-          *lastSlash = '\0';
-          IShellLinkA_SetWorkingDirectory(pShellLink, targetDir);
+          *lastSlash = L'\0';
+          IShellLinkW_SetWorkingDirectory(pShellLink, targetDir);
         }
       }
 
       // Set arguments
-      if (strlen(arguments) > 0) {
-        IShellLinkA_SetArguments(pShellLink, arguments);
+      if (argumentsW) {
+        IShellLinkW_SetArguments(pShellLink, argumentsW);
       }
 
       // Save shortcut
       IPersistFile *pPersistFile = NULL;
-      hres = IShellLinkA_QueryInterface(pShellLink, &IID_IPersistFile,
+      hres = IShellLinkW_QueryInterface(pShellLink, &IID_IPersistFile,
                                         (LPVOID *)&pPersistFile);
 
       if (SUCCEEDED(hres)) {
-        // Convert to wide character
-        // L13修复：检查转换结果（与cmd_shortcut及回退路径保持一致），
-        // 失败时wsz为未初始化栈内存，Save会写到垃圾路径
-        WCHAR wsz[MAX_PATH];
-        int wideLen =
-            MultiByteToWideChar(CP_UTF8, 0, shortcutPath, -1, wsz, MAX_PATH);
-        if (wideLen == 0) {
-          printf("Error: Failed to convert path to Unicode (error=%lu)\n",
-                 GetLastError());
-          IPersistFile_Release(pPersistFile);
-          IShellLinkA_Release(pShellLink);
-          CoUninitialize();
-          return;
-        }
-
-        hres = IPersistFile_Save(pPersistFile, wsz, TRUE);
+        hres = IPersistFile_Save(pPersistFile, shortcutPathW, TRUE);
 
         if (SUCCEEDED(hres)) {
           printf("Autorun entry added/updated: %s\n", entryName);
@@ -1234,10 +1582,11 @@ void cmd_autorun(int argc, char *argv[]) {
           if (useSystemStartup) {
             printf("In system startup directory\n");
             // 写入系统级后，删除用户级同名重复项，只保留系统级
-            if (userExists && hasUserDir) {
-              if (DeleteFileA(userShortcut)) {
+            if (userExists && userShortcutW) {
+              if (DeleteFileW(userShortcutW)) {
                 printf("Duplicate autorun entry removed from user startup "
                        "directory (keeping system entry)\n");
+                userExists = FALSE;
               } else {
                 printf("Warning: Unable to remove duplicate user autorun "
                        "entry: %s (Error code: %lu)\n",
@@ -1248,7 +1597,7 @@ void cmd_autorun(int argc, char *argv[]) {
             printf("In user startup directory\n");
           }
 
-          if (strlen(arguments) > 0) {
+          if (arguments[0]) {
             printf("Arguments: %s\n", arguments);
           }
         } else {
@@ -1259,52 +1608,57 @@ void cmd_autorun(int argc, char *argv[]) {
               // 系统级已存在时不能用用户级覆盖，避免出现重复项
               printf("Error: Unable to update system autorun entry: %s\n",
                      shortcutPath);
-            } else if (hasUserDir) {
+              g_cmd_rc = 1;
+            } else if (hasUserDir && userShortcutW) {
               printf("Unable to save to system startup directory, trying user "
                      "startup directory...\n");
+              hres = IPersistFile_Save(pPersistFile, userShortcutW, TRUE);
 
-              // Try to save to user startup directory
-              // High #4修复：正确转换ANSI字符串为Unicode
-              WCHAR wszUserShortcut[MAX_PATH];
-              int wideLen = MultiByteToWideChar(CP_UTF8, 0, userShortcut, -1,
-                                                wszUserShortcut, MAX_PATH);
-              if (wideLen == 0) {
-                printf("Error: Failed to convert path to Unicode (error=%lu)\n",
-                       GetLastError());
-              } else {
-                hres = IPersistFile_Save(pPersistFile, wszUserShortcut, TRUE);
+              if (SUCCEEDED(hres)) {
+                printf("Autorun entry added/updated: %s\n", entryName);
+                printf("Shortcut created: %s\n", userShortcut);
+                printf("In user startup directory\n");
 
-                if (SUCCEEDED(hres)) {
-                  printf("Autorun entry added/updated: %s\n", entryName);
-                  printf("Shortcut created: %s\n", userShortcut);
-                  printf("In user startup directory\n");
-
-                  if (strlen(arguments) > 0) {
-                    printf("Arguments: %s\n", arguments);
-                  }
-                } else {
-                  printf("Error: Unable to save shortcut to %s\n",
-                         userShortcut);
+                if (arguments[0]) {
+                  printf("Arguments: %s\n", arguments);
                 }
+              } else {
+                printf("Error: Unable to save shortcut to %s\n", userShortcut);
+                g_cmd_rc = 1;
               }
             } else {
               printf("Error: Unable to save shortcut to %s\n", shortcutPath);
+              g_cmd_rc = 1;
             }
           } else {
             printf("Error: Unable to save shortcut to %s\n", shortcutPath);
+            g_cmd_rc = 1;
           }
         }
 
         IPersistFile_Release(pPersistFile);
+      } else {
+        printf("Error: Unable to get IPersistFile interface (hr=0x%08lX)\n",
+               (unsigned long)hres);
+        g_cmd_rc = 1;
       }
 
-      IShellLinkA_Release(pShellLink);
+      IShellLinkW_Release(pShellLink);
     } else {
-      printf("Error: Unable to create shortcut object\n");
+      printf("Error: Unable to create shortcut object (hr=0x%08lX)\n",
+             (unsigned long)hres);
+      g_cmd_rc = 1;
     }
 
     CoUninitialize();
+
+    free(targetW);
+    free(argumentsW);
+    free(workingDirW);
   }
+
+  free(systemShortcutW);
+  free(userShortcutW);
 }
 
 void cmd_task(int argc, char *argv[]) {
@@ -1312,7 +1666,7 @@ void cmd_task(int argc, char *argv[]) {
   // L12修复：支持--h/--help（在提权逻辑之前，避免查看帮助触发UAC）
   for (int i = 2; i < argc; i++) {
     if (strcmp(argv[i], "--h") == 0 || strcmp(argv[i], "--help") == 0) {
-      printf("Usage: spcmd task --name=task_name --exec=program_path [--trigger=daily|weekly|monthly] [--starttime=HH:MM] [--startdate=YYYY-MM-DD]\n");
+      printf("Usage: spcmd task --name=task_name --exec=program_path [--trigger=daily|weekly|monthly] [--starttime=HH:MM] [--startdate=YYYY-MM-DD] [--remove]\n");
       return;
     }
   }
@@ -1323,6 +1677,7 @@ void cmd_task(int argc, char *argv[]) {
   char triggerType[20] = "daily"; // default trigger
   char startTime[10] = "09:00";   // default start time
   char startDate[15] = {0};       // default to today
+  BOOL removeTask = FALSE;
 
   BOOL hasName = FALSE;
   BOOL hasExec = FALSE;
@@ -1351,31 +1706,55 @@ void cmd_task(int argc, char *argv[]) {
     } else if (strncmp(argv[i], "--startdate=", 12) == 0) {
       strncpy(startDate, argv[i] + 12, sizeof(startDate) - 1);
       startDate[sizeof(startDate) - 1] = '\0';
+    } else if (strcmp(argv[i], "--remove") == 0) {
+      removeTask = TRUE;
+    } else if (strcmp(argv[i], "--once") == 0) {
+      // 提权标记，由 ElevatePrivileges 追加
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      g_cmd_rc = 1;
+      return;
     }
   }
 
   // Check required parameters
-  if (!hasName || !hasExec) {
-    printf("Error: Task name and program path must be specified\n");
-
+  if (!hasName) {
+    printf("Error: Task name must be specified (--name=task_name)\n");
+    g_cmd_rc = 1;
+    return;
+  }
+  if (!removeTask && !hasExec) {
+    printf("Error: Program path must be specified (--exec=program_path)\n");
+    g_cmd_rc = 1;
     return;
   }
 
   // H1修复：校验将嵌入schtasks命令的参数，拒绝命令注入危险字符与非法格式
   if (contains_cmd_metachar(taskName) || contains_cmd_metachar(programPath)) {
     printf("Error: Invalid characters in --name or --exec (quote, percent, ampersand, pipe, redirect and control characters are not allowed)\n");
+    g_cmd_rc = 1;
     return;
   }
-  if (!is_valid_hhmm(startTime)) {
+  // 白名单校验 trigger 类型，防止经 --trigger 注入 schtasks 命令
+  if (!removeTask && strcmp(triggerType, "daily") != 0 &&
+      strcmp(triggerType, "weekly") != 0 &&
+      strcmp(triggerType, "monthly") != 0) {
+    printf("Error: Invalid --trigger, expected daily|weekly|monthly\n");
+    g_cmd_rc = 1;
+    return;
+  }
+  if (!removeTask && !is_valid_hhmm(startTime)) {
     printf("Error: Invalid --starttime, expected HH:MM format (e.g. 09:00)\n");
+    g_cmd_rc = 1;
     return;
   }
-  if (!is_valid_yyyymmdd(startDate)) {
+  if (!removeTask && !is_valid_yyyymmdd(startDate)) {
     printf("Error: Invalid --startdate, expected YYYY-MM-DD format (e.g. 2026-01-01)\n");
+    g_cmd_rc = 1;
     return;
   }
 
-  // 尝试创建任务通常需要管理员权限
+  // 尝试创建/删除任务通常需要管理员权限
   BOOL needAdmin = TRUE;
 
   // 检查是否已经尝试过提权（防止无限循环）
@@ -1389,7 +1768,7 @@ void cmd_task(int argc, char *argv[]) {
 
   // 如果需要管理员权限但当前没有管理员权限，则尝试提升权限
   if (needAdmin && !IsRunAsAdmin() && !alreadyElevated) {
-    printf("创建计划任务需要管理员权限，正在请求权限提升...\n");
+    printf("创建/删除计划任务需要管理员权限，正在请求权限提升...\n");
 
     // 尝试提升权限
     if (ElevatePrivileges(argc, argv)) {
@@ -1397,11 +1776,44 @@ void cmd_task(int argc, char *argv[]) {
       return;
     } else {
       // 如果提升失败，询问用户是否继续以普通权限尝试
-      printf("权限提升失败，将以普通权限尝试创建任务...\n");
+      printf("权限提升失败，将以普通权限尝试...\n");
     }
   }
 
-  // 检查文件是否存在
+  if (removeTask) {
+    printf("Deleting scheduled task: %s\n", taskName);
+    char command[1024];
+    snprintf(command, sizeof(command), "schtasks /delete /tn \"%s\" /f",
+             taskName);
+
+    printf("Executing command: %s\n", command);
+
+    int result;
+    {
+      int wlen = MultiByteToWideChar(CP_UTF8, 0, command, -1, NULL, 0);
+      if (wlen <= 0) {
+        printf("Error: Failed to convert command to Unicode\n");
+        g_cmd_rc = 1;
+        return;
+      }
+      wchar_t *wcommand = (wchar_t *)malloc(wlen * sizeof(wchar_t));
+      if (!wcommand) {
+        printf("Error: Memory allocation failed\n");
+        g_cmd_rc = 1;
+        return;
+      }
+      MultiByteToWideChar(CP_UTF8, 0, command, -1, wcommand, wlen);
+      result = _wsystem(wcommand);
+      free(wcommand);
+    }
+    if (result == 0) {
+      printf("Task '%s' removed successfully\n", taskName);
+    } else {
+      printf("Error: Failed to remove task '%s'\n", taskName);
+      g_cmd_rc = 1;
+    }
+    return;
+  }
 
   printf("Creating scheduled task: %s\n", taskName);
   printf("Program: %s\n", programPath);
@@ -1428,7 +1840,7 @@ void cmd_task(int argc, char *argv[]) {
       strncpy(scheduleType, "WEEKLY", sizeof(scheduleType) - 1);
     } else if (strcmp(triggerType, "monthly") == 0) {
       strncpy(scheduleType, "MONTHLY", sizeof(scheduleType) - 1);
-    } else { // 默认每日任务
+    } else { // 每日任务
       strncpy(scheduleType, "DAILY", sizeof(scheduleType) - 1);
     }
     scheduleType[sizeof(scheduleType) - 1] = '\0';
@@ -1447,7 +1859,7 @@ void cmd_task(int argc, char *argv[]) {
       strncpy(scheduleType, "WEEKLY", sizeof(scheduleType) - 1);
     } else if (strcmp(triggerType, "monthly") == 0) {
       strncpy(scheduleType, "MONTHLY", sizeof(scheduleType) - 1);
-    } else { // 默认每日任务
+    } else { // 每日任务
       strncpy(scheduleType, "DAILY", sizeof(scheduleType) - 1);
     }
     scheduleType[sizeof(scheduleType) - 1] = '\0';
@@ -1468,11 +1880,13 @@ void cmd_task(int argc, char *argv[]) {
     int wlen = MultiByteToWideChar(CP_UTF8, 0, command, -1, NULL, 0);
     if (wlen <= 0) {
       printf("Error: Failed to convert command to Unicode\n");
+      g_cmd_rc = 1;
       return;
     }
     wchar_t *wcommand = (wchar_t *)malloc(wlen * sizeof(wchar_t));
     if (!wcommand) {
       printf("Error: Memory allocation failed\n");
+      g_cmd_rc = 1;
       return;
     }
     MultiByteToWideChar(CP_UTF8, 0, command, -1, wcommand, wlen);
@@ -1483,6 +1897,7 @@ void cmd_task(int argc, char *argv[]) {
     printf("Task '%s' created successfully\n", taskName);
   } else {
     printf("Error: Failed to create task '%s'\n", taskName);
+    g_cmd_rc = 1;
   }
 }
 
@@ -1511,86 +1926,106 @@ void cmd_restart(int argc, char *argv[]) {
       strncpy(workingDir, argv[i] + 10, MAX_PATH - 1);
       workingDir[MAX_PATH - 1] = '\0';
       hasWorkDir = TRUE;
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      g_cmd_rc = 1;
+      return;
     }
   }
 
   // Check required parameters
-  if (!hasPath) {
+  if (!hasPath || processPath[0] == '\0') {
     printf("Error: Process path must be specified (--path=process_path)\n");
+    g_cmd_rc = 1;
+    return;
+  }
 
+  WCHAR *processPathW = u8_to_w(processPath);
+  WCHAR *workingDirW = hasWorkDir && workingDir[0] ? u8_to_w(workingDir) : NULL;
+  if (!processPathW || (hasWorkDir && workingDir[0] && !workingDirW)) {
+    printf("Error: Failed to convert path to Unicode\n");
+    free(processPathW);
+    free(workingDirW);
+    g_cmd_rc = 1;
     return;
   }
 
   // Check if file exists
-  if (GetFileAttributesA(processPath) == INVALID_FILE_ATTRIBUTES) {
+  if (GetFileAttributesW(processPathW) == INVALID_FILE_ATTRIBUTES) {
     printf("Error: Process file does not exist: %s\n", processPath);
+    free(processPathW);
+    free(workingDirW);
+    g_cmd_rc = 1;
     return;
   }
 
   // Check if working directory exists (if specified)
-  if (hasWorkDir && GetFileAttributesA(workingDir) == INVALID_FILE_ATTRIBUTES) {
+  if (workingDirW &&
+      GetFileAttributesW(workingDirW) == INVALID_FILE_ATTRIBUTES) {
     printf("Warning: Working directory does not exist: %s\n", workingDir);
     hasWorkDir = FALSE; // Don't use invalid working directory
+    free(workingDirW);
+    workingDirW = NULL;
   }
 
   printf("Restarting process: %s\n", processPath);
 
   // Get filename from path
-  char *fileName = strrchr(processPath, '\\');
-  if (fileName == NULL) {
-    fileName = processPath;
-  } else {
-    fileName++; // Skip the backslash
-  }
+  const WCHAR *fileNameW = wcsrchr(processPathW, L'\\');
+  fileNameW = fileNameW ? fileNameW + 1 : processPathW;
 
   // Remove extension for process name comparison
-  char processName[MAX_PATH];
-  strncpy(processName, fileName, MAX_PATH - 1);
-  processName[MAX_PATH - 1] = '\0';
-  char *dot = strrchr(processName, '.');
+  WCHAR processName[MAX_PATH];
+  wcsncpy(processName, fileNameW, MAX_PATH - 1);
+  processName[MAX_PATH - 1] = L'\0';
+  WCHAR *dot = wcsrchr(processName, L'.');
   if (dot != NULL) {
-    *dot = '\0';
+    *dot = L'\0';
   }
 
   // First, try to find and kill existing processes with the same name
-  PROCESSENTRY32 pe32;
+  PROCESSENTRY32W pe32;
   HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 
   if (hSnapshot != INVALID_HANDLE_VALUE) {
-    pe32.dwSize = sizeof(PROCESSENTRY32);
+    pe32.dwSize = sizeof(PROCESSENTRY32W);
 
-    if (Process32First(hSnapshot, &pe32)) {
+    if (Process32FirstW(hSnapshot, &pe32)) {
       do {
-        // Compare process name (without extension) with our target
-        // 创建进程名的副本以避免修改原始数据
-        char procName[MAX_PATH];
-        strncpy(procName, pe32.szExeFile, MAX_PATH - 1);
-        procName[MAX_PATH - 1] = '\0';
+        WCHAR procName[MAX_PATH];
+        wcsncpy(procName, pe32.szExeFile, MAX_PATH - 1);
+        procName[MAX_PATH - 1] = L'\0';
 
-        char *procDot = strrchr(procName, '.');
+        WCHAR *procDot = wcsrchr(procName, L'.');
         if (procDot != NULL) {
-          *procDot = '\0';
+          *procDot = L'\0';
         }
 
-        if (_stricmp(procName, processName) == 0) {
+        if (_wcsicmp(procName, processName) == 0) {
           // Found matching process, kill it
           HANDLE hProcess =
               OpenProcess(PROCESS_TERMINATE, FALSE, pe32.th32ProcessID);
           if (hProcess != NULL) {
             if (TerminateProcess(hProcess, 0)) {
-              printf("Killed process: %s (PID: %lu)\n", pe32.szExeFile,
-                     pe32.th32ProcessID);
+              char *nameUtf8 = w_to_u8(pe32.szExeFile);
+              printf("Killed process: %s (PID: %lu)\n",
+                     nameUtf8 ? nameUtf8 : "?", pe32.th32ProcessID);
+              free(nameUtf8);
             } else {
-              printf("Failed to kill process: %s (PID: %lu)\n", pe32.szExeFile,
-                     pe32.th32ProcessID);
+              char *nameUtf8 = w_to_u8(pe32.szExeFile);
+              printf("Failed to kill process: %s (PID: %lu)\n",
+                     nameUtf8 ? nameUtf8 : "?", pe32.th32ProcessID);
+              free(nameUtf8);
             }
             CloseHandle(hProcess);
           } else {
-            printf("Failed to open process: %s (PID: %lu)\n", pe32.szExeFile,
-                   pe32.th32ProcessID);
+            char *nameUtf8 = w_to_u8(pe32.szExeFile);
+            printf("Failed to open process: %s (PID: %lu)\n",
+                   nameUtf8 ? nameUtf8 : "?", pe32.th32ProcessID);
+            free(nameUtf8);
           }
         }
-      } while (Process32Next(hSnapshot, &pe32));
+      } while (Process32NextW(hSnapshot, &pe32));
     }
     CloseHandle(hSnapshot);
   }
@@ -1607,28 +2042,27 @@ void cmd_restart(int argc, char *argv[]) {
     processStillRunning = FALSE;
     HANDLE hSnapshot2 = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (hSnapshot2 != INVALID_HANDLE_VALUE) {
-      PROCESSENTRY32 pe32_2;
-      pe32_2.dwSize = sizeof(PROCESSENTRY32);
+      PROCESSENTRY32W pe32_2;
+      pe32_2.dwSize = sizeof(PROCESSENTRY32W);
 
-      if (Process32First(hSnapshot2, &pe32_2)) {
+      if (Process32FirstW(hSnapshot2, &pe32_2)) {
         do {
-          // 创建进程名的副本以避免修改原始数据
-          char procName2[MAX_PATH];
-          strncpy(procName2, pe32_2.szExeFile, MAX_PATH - 1);
-          procName2[MAX_PATH - 1] = '\0';
+          WCHAR procName2[MAX_PATH];
+          wcsncpy(procName2, pe32_2.szExeFile, MAX_PATH - 1);
+          procName2[MAX_PATH - 1] = L'\0';
 
-          char *procDot2 = strrchr(procName2, '.');
+          WCHAR *procDot2 = wcsrchr(procName2, L'.');
           if (procDot2 != NULL) {
-            *procDot2 = '\0';
+            *procDot2 = L'\0';
           }
 
-          if (_stricmp(procName2, processName) == 0) {
+          if (_wcsicmp(procName2, processName) == 0) {
             processStillRunning = TRUE;
             printf("Process still running, waiting... (%lu/%lu)\n", waitCount,
                    maxWaitCount);
             break;
           }
-        } while (Process32Next(hSnapshot2, &pe32_2));
+        } while (Process32NextW(hSnapshot2, &pe32_2));
       }
       CloseHandle(hSnapshot2);
     }
@@ -1641,46 +2075,50 @@ void cmd_restart(int argc, char *argv[]) {
   }
 
   // Now start the new process
-  STARTUPINFOA si = {0};
+  STARTUPINFOW si = {0};
   PROCESS_INFORMATION pi = {0};
   si.cb = sizeof(si);
 
   // 如果没有指定工作目录，则使用进程所在目录作为工作目录
-  char *effectiveWorkDir = NULL;
-  char processDir[MAX_PATH] = {0};
+  WCHAR *effectiveWorkDir = NULL;
+  WCHAR processDir[MAX_PATH] = {0};
 
-  if (hasWorkDir) {
-    // 检查指定的工作目录是否存在
-    if (GetFileAttributesA(workingDir) != INVALID_FILE_ATTRIBUTES) {
-      effectiveWorkDir = workingDir;
-    } else {
-      printf("Warning: Specified working directory does not exist: %s\n",
-             workingDir);
-    }
+  if (hasWorkDir && workingDirW) {
+    effectiveWorkDir = workingDirW;
   }
 
   // 如果没有有效的工作目录，使用进程所在目录
   if (effectiveWorkDir == NULL) {
-    // 获取进程文件所在目录
-    strncpy(processDir, processPath, MAX_PATH - 1);
-    processDir[MAX_PATH - 1] = '\0';
-    char *lastSlash = strrchr(processDir, '\\');
+    wcsncpy(processDir, processPathW, MAX_PATH - 1);
+    processDir[MAX_PATH - 1] = L'\0';
+    WCHAR *lastSlash = wcsrchr(processDir, L'\\');
     if (lastSlash != NULL) {
-      *lastSlash = '\0';
+      *lastSlash = L'\0';
       // 检查进程目录是否存在
-      if (GetFileAttributesA(processDir) != INVALID_FILE_ATTRIBUTES) {
+      if (GetFileAttributesW(processDir) != INVALID_FILE_ATTRIBUTES) {
         effectiveWorkDir = processDir;
       }
     }
   }
 
-  // 如果仍然没有有效的工作目录，CreateProcessA将使用默认工作目录
+  // 如果仍然没有有效的工作目录，CreateProcessW将使用默认工作目录
   if (effectiveWorkDir == NULL) {
     printf("Warning: No valid working directory found, using system default\n");
   }
 
+  // 构造带引号的命令行，避免路径含空格时 CreateProcess 解析失败
+  WCHAR cmdLine[MAX_PATH * 2];
+  if (_snwprintf(cmdLine, MAX_PATH * 2 - 1, L"\"%ls\"", processPathW) < 0) {
+    printf("Error: Command line too long\n");
+    free(processPathW);
+    free(workingDirW);
+    g_cmd_rc = 1;
+    return;
+  }
+  cmdLine[MAX_PATH * 2 - 1] = L'\0';
+
   // Create the process
-  if (CreateProcessA(NULL, processPath, NULL, NULL, FALSE, 0, NULL,
+  if (CreateProcessW(NULL, cmdLine, NULL, NULL, FALSE, 0, NULL,
                      effectiveWorkDir, &si, &pi)) {
     printf("Started process: %s (PID: %lu)\n", processPath, pi.dwProcessId);
     CloseHandle(pi.hProcess);
@@ -1688,7 +2126,11 @@ void cmd_restart(int argc, char *argv[]) {
   } else {
     printf("Failed to start process: %s\n", processPath);
     printf("Error code: %lu\n", GetLastError());
+    g_cmd_rc = 1;
   }
+
+  free(processPathW);
+  free(workingDirW);
 }
 
 //==============================================================================
@@ -3019,11 +3461,17 @@ void cmd_infoboxtop(int argc, char *argv[]) {
   ParamContext *context = create_param_context(param_defs, 2);
   if (!context) {
     printf("Error: Failed to create parameter context\n");
+    g_cmd_rc = 1;
     return;
   }
 
   // 解析参数
   parse_parameters(context, argc, argv, 2);
+  if (context->parse_error) {
+    free_param_context(context);
+    g_cmd_rc = 1;
+    return;
+  }
 
   // 获取参数值
   const char *message = get_param_value(context, "message");
@@ -3033,11 +3481,13 @@ void cmd_infoboxtop(int argc, char *argv[]) {
   if (!message) {
     printf("Error: message parameter is required\n");
     free_param_context(context);
+    g_cmd_rc = 1;
     return;
   }
   if (!title) {
     printf("Error: title parameter is required\n");
     free_param_context(context);
+    g_cmd_rc = 1;
     return;
   }
 
@@ -3074,11 +3524,17 @@ void cmd_qboxtop(int argc, char *argv[]) {
   ParamContext *context = create_param_context(param_defs, 3);
   if (!context) {
     printf("Error: Failed to create parameter context\n");
+    g_cmd_rc = 1;
     return;
   }
 
   // 解析参数
   parse_parameters(context, argc, argv, 2);
+  if (context->parse_error) {
+    free_param_context(context);
+    g_cmd_rc = 1;
+    return;
+  }
 
    // 获取参数值
   const char *message = get_param_value(context, "message");
@@ -3089,6 +3545,7 @@ void cmd_qboxtop(int argc, char *argv[]) {
   if (!message || !title || !program) {
     printf("Error: Missing required parameters\n");
     free_param_context(context);
+    g_cmd_rc = 1;
     return;
   }
 
@@ -3104,22 +3561,13 @@ void cmd_qboxtop(int argc, char *argv[]) {
                                      MB_YESNO | MB_ICONQUESTION | MB_SYSTEMMODAL);
 
   if (result == IDYES) {
-    // Run the specified program
-    STARTUPINFO si;
-    PROCESS_INFORMATION pi;
-
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    ZeroMemory(&pi, sizeof(pi));
-
-    // Start the program
-    if (CreateProcessA(NULL, (LPSTR)program, NULL, NULL, FALSE, 0, NULL, NULL,
-                       &si, &pi)) {
+    // Run the specified program (.bat/.cmd through cmd.exe, others directly)
+    if (launch_shell_command_utf8(program, FALSE)) {
       printf("Program '%s' started successfully\n", program);
-      CloseHandle(pi.hProcess);
-      CloseHandle(pi.hThread);
     } else {
-      printf("Error: Failed to start program '%s'\n", program);
+      printf("Error: Failed to start program '%s' (error=%lu)\n", program,
+             GetLastError());
+      g_cmd_rc = 1;
     }
   } else {
     printf("User chose not to run the program\n");
@@ -3482,59 +3930,39 @@ char *resolve_system_variables(const char *input) {
           // 解析变量
           char *var_value = NULL;
 
-          // 处理不同类型的变量
+          // 处理不同类型的变量（统一走 W API + UTF-8 输出，检查返回值）
           if (strncmp(var_name, "folder.", 7) == 0) {
             char *folder_type = var_name + 7;
+            WCHAR wpath[MAX_PATH] = {0};
+            BOOL ok = FALSE;
 
             if (strcmp(folder_type, "desktop") == 0) {
-              char path[MAX_PATH];
-              if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_DESKTOPDIRECTORY, NULL,
-                                             SHGFP_TYPE_CURRENT, path))) {
-                var_value = _strdup(path);
-              }
+              ok = SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY,
+                                              NULL, SHGFP_TYPE_CURRENT, wpath));
             } else if (strcmp(folder_type, "programs") == 0) {
-              char path[MAX_PATH];
-              if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_PROGRAMS, NULL,
-                                             SHGFP_TYPE_CURRENT, path))) {
-                var_value = _strdup(path);
-              }
+              ok = SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL,
+                                              SHGFP_TYPE_CURRENT, wpath));
             } else if (strcmp(folder_type, "start_menu") == 0) {
-              char path[MAX_PATH];
-              if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_STARTMENU, NULL,
-                                             SHGFP_TYPE_CURRENT, path))) {
-                var_value = _strdup(path);
-              }
+              ok = SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_STARTMENU, NULL,
+                                              SHGFP_TYPE_CURRENT, wpath));
             } else if (strcmp(folder_type, "startup") == 0) {
-              char path[MAX_PATH];
-              if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_STARTUP, NULL,
-                                             SHGFP_TYPE_CURRENT, path))) {
-                var_value = _strdup(path);
-              }
+              ok = GetStartupPathW(FALSE, wpath, MAX_PATH);
             } else if (strcmp(folder_type, "appdata") == 0) {
-              char path[MAX_PATH];
-              if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL,
-                                             SHGFP_TYPE_CURRENT, path))) {
-                var_value = _strdup(path);
-              }
+              ok = SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL,
+                                              SHGFP_TYPE_CURRENT, wpath));
             } else if (strcmp(folder_type, "mydocuments") == 0) {
-              char path[MAX_PATH];
-              if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL,
-                                             SHGFP_TYPE_CURRENT, path))) {
-                var_value = _strdup(path);
-              }
+              ok = SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL,
+                                              SHGFP_TYPE_CURRENT, wpath));
             } else if (strcmp(folder_type, "windows") == 0) {
-              char path[MAX_PATH];
-              GetWindowsDirectoryA(path, MAX_PATH);
-              var_value = _strdup(path);
+              ok = GetWindowsDirectoryW(wpath, MAX_PATH) > 0;
             } else if (strcmp(folder_type, "system") == 0) {
-              char path[MAX_PATH];
-              GetSystemDirectoryA(path, MAX_PATH);
-              var_value = _strdup(path);
+              ok = GetSystemDirectoryW(wpath, MAX_PATH) > 0;
             } else if (strcmp(folder_type, "programfiles") == 0) {
-              char path[MAX_PATH];
-              SHGetFolderPathA(NULL, CSIDL_PROGRAM_FILES, NULL,
-                               SHGFP_TYPE_CURRENT, path);
-              var_value = _strdup(path);
+              ok = SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAM_FILES, NULL,
+                                              SHGFP_TYPE_CURRENT, wpath));
+            }
+            if (ok) {
+              var_value = w_to_u8(wpath);
             }
           } else if (strncmp(var_name, "sys.", 4) == 0) {
             char *env_var = var_name + 4;
@@ -3659,8 +4087,13 @@ void save_as_base64_data(const char *bitmap_data, DWORD data_size,
   }
 
   // Save base64 encoded data to file
-  HANDLE hFile = CreateFile(filename, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL, NULL);
+  WCHAR *filenameW = u8_to_w(filename);
+  HANDLE hFile = INVALID_HANDLE_VALUE;
+  if (filenameW) {
+    hFile = CreateFileW(filenameW, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    free(filenameW);
+  }
   if (hFile != INVALID_HANDLE_VALUE) {
     DWORD dwBytesWritten;
     WriteFile(hFile, base64_data, (DWORD)encoded_length, &dwBytesWritten, NULL);
@@ -3668,6 +4101,7 @@ void save_as_base64_data(const char *bitmap_data, DWORD data_size,
     printf("Screenshot Base64 data saved to: %s\n", filename);
   } else {
     printf("Error: Unable to save Base64 data to %s\n", filename);
+    g_cmd_rc = 1;
   }
 
   free(base64_data);
@@ -3961,17 +4395,9 @@ LRESULT CALLBACK WindowWndProc(HWND hwnd, UINT msg, WPARAM wParam,
        // 如果有onClickCommand，执行它
       if (params && params->onClickCommand && params->onClickCommand[0] != '\0') {
         printf("Executing on-click command: %s\n", params->onClickCommand);
-        // 使用CreateProcess直接执行避免cmd /c注入风险
-        STARTUPINFO si = {0};
-        PROCESS_INFORMATION pi = {0};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-
-        if (CreateProcess(NULL, params->onClickCommand, NULL, NULL, FALSE,
-                          CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-          CloseHandle(pi.hProcess);
-          CloseHandle(pi.hThread);
+        if (!launch_shell_command_utf8(params->onClickCommand, TRUE)) {
+          printf("Error: Failed to execute on-click command (error=%lu)\n",
+                 GetLastError());
         }
       }
       DestroyWindow(hwnd);
@@ -4088,7 +4514,7 @@ void cmd_window(int argc, char *argv[]) {
     } else if (strncmp(argv[i], "--height=", 9) == 0) {
       height = safe_strtoi(argv[i] + 9, 100, 2000, 400);
     } else if (strncmp(argv[i], "--fontsize=", 11) == 0) {
-      fontSize = safe_strtoi(argv[i] + 11, 8, 72, 12);
+      fontSize = safe_strtoi(argv[i] + 11, 8, 72, 18);
     } else if (strncmp(argv[i], "--bgcolor=", 10) == 0) {
       char *colorStr = argv[i] + 10;
       // 检查是否是RGB格式 (r,g,b)
@@ -4164,12 +4590,17 @@ void cmd_window(int argc, char *argv[]) {
      } else if (strncmp(argv[i], "--onclick=", 10) == 0) {
        hasOnClick = TRUE;
        onClickCommand = argv[i] + 10;
+     } else {
+       printf("Error: unknown argument: %s\n", argv[i]);
+       g_cmd_rc = 1;
+       return;
      }
    }
 
   // Check if required parameters are provided
   if (!hasText) {
     printf("Error: Text parameter is required.\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -4177,6 +4608,7 @@ void cmd_window(int argc, char *argv[]) {
   char *processedMessage = (char *)malloc(strlen(message) * 2 + 1);
   if (!processedMessage) {
     printf("Error: Memory allocation failed\n");
+    g_cmd_rc = 1;
     return;
   }
   int j = 0;
@@ -4203,6 +4635,7 @@ void cmd_window(int argc, char *argv[]) {
     if (modal) {
       EnumWindows(EnumWindowsProcEnable, (LPARAM)NULL);
     }
+    g_cmd_rc = 1;
     return;
   }
 
@@ -4261,6 +4694,7 @@ void cmd_window(int argc, char *argv[]) {
     if (modal) {
       EnumWindows(EnumWindowsProcEnable, (LPARAM)NULL);
     }
+    g_cmd_rc = 1;
     return;
   }
   MultiByteToWideChar(CP_UTF8, 0, title, -1, wideTitle, titleLen);
@@ -4280,6 +4714,7 @@ void cmd_window(int argc, char *argv[]) {
     if (modal) {
       EnumWindows(EnumWindowsProcEnable, (LPARAM)NULL);
     }
+    g_cmd_rc = 1;
     return;
   }
   WideCharToMultiByte(CP_ACP, 0, wideTitle, -1, ansiTitle, ansiLen, NULL, NULL);
@@ -4308,6 +4743,7 @@ void cmd_window(int argc, char *argv[]) {
     if (modal) {
       EnumWindows(EnumWindowsProcEnable, (LPARAM)NULL);
     }
+    g_cmd_rc = 1;
     return;
   }
 
@@ -4390,53 +4826,54 @@ Cleanup:
   return fIsRunAsAdmin;
 }
 
-// 兼容Windows XP/Vista/7/10/11获取开机自启目录
+// 兼容Windows XP/Vista/7/10/11获取开机自启目录（返回 UTF-8 路径，内部用 W API）
 BOOL GetStartupPath(BOOL forAllUsers, char *path, int pathSize) {
-  DWORD dwMajorVersion = 0, dwMinorVersion = 0;
-  GetWindowsVersionSafe(&dwMajorVersion, &dwMinorVersion);
+  WCHAR wpath[MAX_PATH];
+  if (!GetStartupPathW(forAllUsers, wpath, MAX_PATH)) {
+    return FALSE;
+  }
+  int n = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, path, pathSize, NULL, NULL);
+  return n > 0;
+}
 
+// 获取开机自启目录（宽字符版）；XP 用 CSIDL，Vista+ 用已知文件夹 API
+BOOL GetStartupPathW(BOOL forAllUsers, WCHAR *path, int pathSize) {
   if (forAllUsers) {
     // Windows Vista+ 使用新的API
-    if (dwMajorVersion >= 6) {
-      typedef HRESULT(WINAPI * PFN_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR *);
-      PFN_SHGetKnownFolderPath pfnSHGetKnownFolderPath = (PFN_SHGetKnownFolderPath)
-        GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHGetKnownFolderPath");
-      if (pfnSHGetKnownFolderPath) {
-        PWSTR pwStr = NULL;
-        HRESULT hr = pfnSHGetKnownFolderPath((REFKNOWNFOLDERID)&FOLDERID_CommonStartup, 0, NULL, &pwStr);
-        if (SUCCEEDED(hr) && pwStr) {
-          WideCharToMultiByte(CP_ACP, 0, pwStr, -1, path, pathSize, NULL, NULL);
-          CoTaskMemFree(pwStr);
-          return TRUE;
-        }
+    typedef HRESULT(WINAPI * PFN_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR *);
+    PFN_SHGetKnownFolderPath pfnSHGetKnownFolderPath = (PFN_SHGetKnownFolderPath)
+      GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHGetKnownFolderPath");
+    if (pfnSHGetKnownFolderPath) {
+      PWSTR pwStr = NULL;
+      HRESULT hr = pfnSHGetKnownFolderPath((REFKNOWNFOLDERID)&FOLDERID_CommonStartup, 0, NULL, &pwStr);
+      if (SUCCEEDED(hr) && pwStr) {
+        wcsncpy(path, pwStr, pathSize - 1);
+        path[pathSize - 1] = L'\0';
+        CoTaskMemFree(pwStr);
+        return TRUE;
       }
-    }
-    // Windows XP 使用旧API
-    if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_COMMON_STARTUP, NULL,
-                                    SHGFP_TYPE_CURRENT, path))) {
-      return TRUE;
     }
   } else {
     // Windows Vista+ 使用新的API
-    if (dwMajorVersion >= 6) {
-      typedef HRESULT(WINAPI * PFN_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR *);
-      PFN_SHGetKnownFolderPath pfnSHGetKnownFolderPath = (PFN_SHGetKnownFolderPath)
-        GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHGetKnownFolderPath");
-      if (pfnSHGetKnownFolderPath) {
-        PWSTR pwStr = NULL;
-        HRESULT hr = pfnSHGetKnownFolderPath((REFKNOWNFOLDERID)&FOLDERID_Startup, 0, NULL, &pwStr);
-        if (SUCCEEDED(hr) && pwStr) {
-          WideCharToMultiByte(CP_ACP, 0, pwStr, -1, path, pathSize, NULL, NULL);
-          CoTaskMemFree(pwStr);
-          return TRUE;
-        }
+    typedef HRESULT(WINAPI * PFN_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR *);
+    PFN_SHGetKnownFolderPath pfnSHGetKnownFolderPath = (PFN_SHGetKnownFolderPath)
+      GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHGetKnownFolderPath");
+    if (pfnSHGetKnownFolderPath) {
+      PWSTR pwStr = NULL;
+      HRESULT hr = pfnSHGetKnownFolderPath((REFKNOWNFOLDERID)&FOLDERID_Startup, 0, NULL, &pwStr);
+      if (SUCCEEDED(hr) && pwStr) {
+        wcsncpy(path, pwStr, pathSize - 1);
+        path[pathSize - 1] = L'\0';
+        CoTaskMemFree(pwStr);
+        return TRUE;
       }
     }
-    // Windows XP 使用旧API
-    if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_STARTUP, NULL,
-                                    SHGFP_TYPE_CURRENT, path))) {
-      return TRUE;
-    }
+  }
+  // Windows XP 使用旧API
+  if (SUCCEEDED(SHGetFolderPathW(NULL,
+                                 forAllUsers ? CSIDL_COMMON_STARTUP : CSIDL_STARTUP,
+                                 NULL, SHGFP_TYPE_CURRENT, path))) {
+    return TRUE;
   }
   return FALSE;
 }
@@ -4538,10 +4975,15 @@ void cmd_notify(int argc, char *argv[]) {
 
   // 解析参数
   parse_parameters(context, argc, argv, 2);
+  if (context->parse_error) {
+    free_param_context(context);
+    g_cmd_rc = 1;
+    return;
+  }
 
   // 检查必填参数
   if (!check_required_params(context)) {
-
+    g_cmd_rc = 1;
     free_param_context(context);
     return;
   }
@@ -4801,6 +5243,248 @@ void display_ini_data(struct IniData *data) {
   }
 }
 
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+} StrBuf;
+
+static BOOL sb_append(StrBuf *sb, const char *s, size_t n) {
+  if (sb->len + n + 1 > sb->cap) {
+    size_t new_cap = sb->cap ? sb->cap : 1024;
+    while (new_cap < sb->len + n + 1)
+      new_cap *= 2;
+    char *p = (char *)realloc(sb->data, new_cap);
+    if (!p)
+      return FALSE;
+    sb->data = p;
+    sb->cap = new_cap;
+  }
+  memcpy(sb->data + sb->len, s, n);
+  sb->len += n;
+  sb->data[sb->len] = '\0';
+  return TRUE;
+}
+
+static const char *trim_span(const char *s, size_t len, size_t *out_len) {
+  while (len > 0 && isspace((unsigned char)*s)) {
+    s++;
+    len--;
+  }
+  while (len > 0 && isspace((unsigned char)s[len - 1]))
+    len--;
+  *out_len = len;
+  return s;
+}
+
+// 解析 INI 行：返回 section 行或 key=value 行的信息
+// 返回值：1=section 行，2=key=value 行，0=其他
+static int ini_classify_line(const char *line, size_t len,
+                             const char **sec, size_t *sec_len,
+                             const char **key, size_t *key_len) {
+  size_t tlen = 0;
+  const char *t = trim_span(line, len, &tlen);
+  if (tlen == 0 || *t == ';' || *t == '#')
+    return 0;
+  if (*t == '[') {
+    const char *end = memchr(t + 1, ']', tlen - 1);
+    if (!end)
+      return 0;
+    *sec = trim_span(t + 1, (size_t)(end - (t + 1)), sec_len);
+    return 1;
+  }
+  const char *eq = memchr(t, '=', tlen);
+  const char *colon = memchr(t, ':', tlen);
+  if (colon && (!eq || colon < eq))
+    eq = colon;
+  if (!eq)
+    return 0;
+  *key = trim_span(t, (size_t)(eq - t), key_len);
+  return 2;
+}
+
+// 按行编辑 INI：仅新增/更新/删除匹配 section+key 的行，
+// 保留注释、空行、无法解析的行与原始换行风格。
+// do_delete=TRUE 删除，FALSE 更新或新增；out_found 返回是否找到目标 key。
+static BOOL ini_edit_utf8(const char *filePath, const char *section,
+                          const char *key, const char *value, BOOL do_delete,
+                          BOOL *out_found) {
+  if (out_found)
+    *out_found = FALSE;
+
+  size_t len = 0;
+  BOOL had_bom = FALSE;
+  char *content = read_file_utf8(filePath, &len, &had_bom);
+  BOOL file_exists = (content != NULL);
+  if (!file_exists) {
+    if (do_delete)
+      return FALSE;
+    content = (char *)_strdup("");
+    if (!content)
+      return FALSE;
+    len = 0;
+    had_bom = TRUE; // 新建文件沿用原有 UTF-8 BOM 约定
+  }
+
+  size_t start_off = (file_exists && had_bom) ? 3 : 0;
+  // 检测换行风格
+  const char *nl = "\r\n";
+  const char *first_nl = (const char *)memchr(content + start_off, '\n',
+                                              len - start_off);
+  if (first_nl && first_nl > content + start_off && first_nl[-1] != '\r')
+    nl = "\n";
+  if (!first_nl && len == 0)
+    nl = "\r\n";
+
+  char sec_buf[256] = {0};
+  BOOL sec_found = (section[0] == '\0');
+  size_t insert_after = start_off; // 目标 section 的最后一个内容行结束偏移
+  BOOL insert_after_valid = FALSE;
+  if (section[0] == '\0')
+    insert_after = start_off;
+
+  StrBuf out = {0};
+  if (!sb_append(&out, had_bom ? "\xEF\xBB\xBF" : "", had_bom ? 3 : 0)) {
+    free(content);
+    return FALSE;
+  }
+
+  BOOL found = FALSE;
+  size_t pos = start_off;
+  while (pos < len) {
+    const char *line = content + pos;
+    const char *nlpos = (const char *)memchr(line, '\n', len - pos);
+    size_t line_total = nlpos ? (size_t)(nlpos - line) + 1 : len - pos;
+    size_t line_body = line_total;
+    if (nlpos) {
+      line_body--;
+      if (line_body > 0 && line[line_body - 1] == '\r')
+        line_body--;
+    }
+
+    const char *sec = NULL, *k = NULL;
+    size_t sec_l = 0, k_l = 0;
+    int cls = ini_classify_line(line, line_body, &sec, &sec_l, &k, &k_l);
+    if (cls == 1) {
+      if (sec_l < sizeof(sec_buf)) {
+        memcpy(sec_buf, sec, sec_l);
+        sec_buf[sec_l] = '\0';
+        if (strcmp(sec_buf, section) == 0) {
+          sec_found = TRUE;
+          insert_after = pos + line_total;
+          insert_after_valid = TRUE;
+        }
+      }
+      if (!sb_append(&out, line, line_total)) {
+        free(content);
+        free(out.data);
+        return FALSE;
+      }
+    } else if (cls == 2 && strcmp(sec_buf, section) == 0 &&
+               k_l == strlen(key) && memcmp(k, key, k_l) == 0) {
+      found = TRUE;
+      if (!do_delete) {
+        // 保留行首缩进：原样写回 key = value
+        if (!sb_append(&out, k, k_l) || !sb_append(&out, " = ", 3) ||
+            !sb_append(&out, value, strlen(value)) ||
+            !sb_append(&out, nl, strlen(nl))) {
+          free(content);
+          free(out.data);
+          return FALSE;
+        }
+      }
+      // 删除时跳过该行（连同其换行）
+    } else {
+      if (!sb_append(&out, line, line_total)) {
+        free(content);
+        free(out.data);
+        return FALSE;
+      }
+      // 当前 section 内任意行之后都可作为新增插入点
+      if (strcmp(sec_buf, section) == 0) {
+        insert_after = pos + line_total;
+        insert_after_valid = TRUE;
+      }
+    }
+    pos += line_total;
+  }
+
+  BOOL modified = found ||
+                  (!do_delete && !found);
+  if (!do_delete && !found) {
+    // 生成要插入的文本
+    StrBuf ins = {0};
+    if (!sec_found) {
+      if (!sb_append(&ins, "[", 1) || !sb_append(&ins, section, strlen(section)) ||
+          !sb_append(&ins, "]", 1) || !sb_append(&ins, nl, strlen(nl))) {
+        free(content);
+        free(out.data);
+        free(ins.data);
+        return FALSE;
+      }
+    }
+    if (!sb_append(&ins, key, strlen(key)) || !sb_append(&ins, " = ", 3) ||
+        !sb_append(&ins, value, strlen(value)) ||
+        !sb_append(&ins, nl, strlen(nl))) {
+      free(content);
+      free(out.data);
+      free(ins.data);
+      return FALSE;
+    }
+
+    if (section[0] == '\0') {
+      // 无节区键插入到文件开头（BOM 之后）
+      StrBuf final = {0};
+      if (!sb_append(&final, out.data, start_off) ||
+          !sb_append(&final, ins.data, ins.len) ||
+          !sb_append(&final, out.data + start_off, out.len - start_off)) {
+        free(content);
+        free(out.data);
+        free(ins.data);
+        free(final.data);
+        return FALSE;
+      }
+      free(out.data);
+      out = final;
+    } else if (insert_after_valid) {
+      size_t cut = insert_after;
+      StrBuf final = {0};
+      if (!sb_append(&final, out.data, cut) ||
+          !sb_append(&final, ins.data, ins.len) ||
+          !sb_append(&final, out.data + cut, out.len - cut)) {
+        free(content);
+        free(out.data);
+        free(ins.data);
+        free(final.data);
+        return FALSE;
+      }
+      free(out.data);
+      out = final;
+    } else {
+      // 节区不存在：追加到文件末尾
+      if (!sb_append(&out, ins.data, ins.len)) {
+        free(content);
+        free(out.data);
+        free(ins.data);
+        return FALSE;
+      }
+    }
+    free(ins.data);
+  }
+
+  free(content);
+  if (out_found)
+    *out_found = found;
+  if (!modified) {
+    free(out.data);
+    return TRUE;
+  }
+  // out 已按 had_bom 带 BOM，写入时不再重复写
+  BOOL ok = write_file_utf8(filePath, out.data, out.len, FALSE);
+  free(out.data);
+  return ok;
+}
+
 void cmd_config(int argc, char *argv[]) {
 
   // L12修复：支持--h/--help
@@ -4843,13 +5527,25 @@ void cmd_config(int argc, char *argv[]) {
       strncpy(value, argv[i] + 8, sizeof(value) - 1);
       value[sizeof(value) - 1] = '\0';
       hasValue = TRUE;
+    } else if (strcmp(argv[i], "--once") == 0) {
+      // 提权标记，由 ElevatePrivileges 追加
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      g_cmd_rc = 1;
+      return;
     }
   }
 
   // Check required parameters
-  if (!hasFile) {
+  if (!hasFile || filePath[0] == '\0') {
     printf("Error: File path must be specified\n");
-
+    g_cmd_rc = 1;
+    return;
+  }
+  if (strlen(section) >= sizeof(section) - 1 ||
+      strlen(key) >= sizeof(key) - 1 || strlen(value) >= sizeof(value) - 1) {
+    printf("Error: Section/key/value too long (max 255 bytes each)\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -4860,32 +5556,40 @@ void cmd_config(int argc, char *argv[]) {
     // 获取单个配置项
     if (!hasSection || !hasKey) {
       printf("Error: Section and key must be specified for get action\n");
+      g_cmd_rc = 1;
+      return;
+    }
 
+    size_t contentLen = 0;
+    char *content = read_file_utf8(filePath, &contentLen, NULL);
+    if (!content) {
+      printf("Error: Unable to open file %s\n", filePath);
+      g_cmd_rc = 1;
       return;
     }
 
     struct IniData data = {0};
-    int result = ini_parse(filePath, config_ini_handler, &data);
-
+    int result = ini_parse_string(content, config_ini_handler, &data);
     if (result == 0) {
       struct IniEntry *entry = find_ini_entry(&data, section, key);
       if (entry) {
         printf("%s\n", entry->value);
       } else {
         printf("Error: Entry not found\n");
+        g_cmd_rc = 1;
       }
-    } else if (result == -1) {
-      printf("Error: Unable to open file %s\n", filePath);
     } else {
       printf("Error: Parse error on line %d\n", result);
+      g_cmd_rc = 1;
     }
     free_ini_data(&data);
+    free(content);
   } else if (strcmp(action, "set") == 0) {
     // 写入INI文件 - 尝试写入系统目录需要管理员权限
     if (!hasSection || !hasKey || !hasValue) {
       printf("Error: Section, key, and value must be specified for write "
              "action\n");
-
+      g_cmd_rc = 1;
       return;
     }
 
@@ -4894,7 +5598,7 @@ void cmd_config(int argc, char *argv[]) {
     char systemDir[MAX_PATH];
     if (GetSystemDirectoryA(systemDir, MAX_PATH) > 0) {
       size_t sysDirLen = strlen(systemDir);
-      if (strncmp(filePath, systemDir, sysDirLen) == 0 &&
+      if (_strnicmp(filePath, systemDir, sysDirLen) == 0 &&
           filePath[sysDirLen] == '\\') {
         // 目标是系统目录，需要管理员权限
         // 检查是否已经尝试过提权（防止无限循环）
@@ -4918,87 +5622,19 @@ void cmd_config(int argc, char *argv[]) {
 
     printf("Writing: [%s] %s = %s\n", section, key, value);
 
-    // 读取现有配置
-    struct IniData data = {0};
-    int parseResult = ini_parse(filePath, config_ini_handler, &data);
-    if (parseResult > 0) {
-      printf("Warning: Parse error on line %d, proceeding with partial data\n", parseResult);
-    }
-
-    // 查找是否已存在该条目
-    struct IniEntry *entry = find_ini_entry(&data, section, key);
-    if (entry) {
-      // 更新现有条目
-      strncpy(entry->value, value, sizeof(entry->value) - 1);
-      entry->value[sizeof(entry->value) - 1] = '\0';
-      printf("Updated existing entry\n");
-    } else {
-      // 添加新条目
-      entry = (struct IniEntry *)malloc(sizeof(struct IniEntry));
-      if (entry) {
-        strncpy(entry->section, section, sizeof(entry->section) - 1);
-        entry->section[sizeof(entry->section) - 1] = '\0';
-        strncpy(entry->name, key, sizeof(entry->name) - 1);
-        entry->name[sizeof(entry->name) - 1] = '\0';
-        strncpy(entry->value, value, sizeof(entry->value) - 1);
-        entry->value[sizeof(entry->value) - 1] = '\0';
-        entry->next = NULL;
-
-        if (data.tail) {
-          data.tail->next = entry;
-        } else {
-          data.head = entry;
-        }
-        data.tail = entry;
-        printf("Added new entry\n");
-      }
-    }
-
-    // 写入文件（使用UTF-8 BOM编码）
-    FILE *file = fopen(filePath, "wb");
-    if (file) {
-      // 写入UTF-8 BOM
-      unsigned char bom[] = {0xEF, 0xBB, 0xBF};
-      fwrite(bom, 1, 3, file);
-
-      // 按section分组写入（L7修复：相邻条目同section时跳过重复的节头）
-      char line[1024];
-      const char *last_section = NULL;
-      struct IniEntry *write_entry = data.head;
-      while (write_entry) {
-        if (write_entry->section[0] != '\0') {
-          if (!last_section || strcmp(last_section, write_entry->section) != 0) {
-            snprintf(line, sizeof(line), "[%s]\n", write_entry->section);
-            fwrite(line, 1, strlen(line), file);
-          }
-        } else {
-          snprintf(line, sizeof(line), "\n");
-          fwrite(line, 1, strlen(line), file);
-        }
-        last_section = write_entry->section;
-
-        if (write_entry->name[0] != '\0') {
-          snprintf(line, sizeof(line), "%s = %s\n", write_entry->name, write_entry->value);
-          fwrite(line, 1, strlen(line), file);
-        }
-        write_entry = write_entry->next;
-      }
-      // L1修复：set路径同样检查fclose返回值（与del路径保持一致）
-      if (fclose(file) == 0) {
-        printf("Configuration saved successfully\n");
-      } else {
-        printf("Error: Failed to save configuration\n");
-      }
-    } else {
+    BOOL found = FALSE;
+    if (!ini_edit_utf8(filePath, section, key, value, FALSE, &found)) {
       printf("Error: Unable to write to file %s\n", filePath);
+      g_cmd_rc = 1;
+    } else {
+      printf(found ? "Updated existing entry\n" : "Added new entry\n");
+      printf("Configuration saved successfully\n");
     }
-
-    free_ini_data(&data);
   } else if (strcmp(action, "del") == 0) {
     // 删除INI条目
     if (!hasSection || !hasKey) {
       printf("Error: Section and key must be specified for delete action\n");
-
+      g_cmd_rc = 1;
       return;
     }
 
@@ -5007,7 +5643,7 @@ void cmd_config(int argc, char *argv[]) {
     char systemDir2[MAX_PATH];
     if (GetSystemDirectoryA(systemDir2, MAX_PATH) > 0) {
       size_t sysDirLen2 = strlen(systemDir2);
-      if (strncmp(filePath, systemDir2, sysDirLen2) == 0 &&
+      if (_strnicmp(filePath, systemDir2, sysDirLen2) == 0 &&
           filePath[sysDirLen2] == '\\') {
         // 目标是系统目录，需要管理员权限
         // 检查是否已经尝试过提权（防止无限循环）
@@ -5031,89 +5667,19 @@ void cmd_config(int argc, char *argv[]) {
 
     printf("Deleting: [%s] %s\n", section, key);
 
-    // 读取现有配置
-    struct IniData data = {0};
-    int parseResult = ini_parse(filePath, config_ini_handler, &data);
-    if (parseResult == -1) {
-      printf("Error: File %s does not exist\n", filePath);
-      return;
-    } else if (parseResult > 0) {
-      printf("Warning: Parse error on line %d, proceeding with partial data\n", parseResult);
-    }
-
-    // 查找并删除条目
-    struct IniEntry *prev = NULL;
-    struct IniEntry *entry = data.head;
     BOOL found = FALSE;
-
-    while (entry) {
-      if (strcmp(entry->section, section) == 0 &&
-          strcmp(entry->name, key) == 0) {
-        // 找到要删除的条目
-        if (prev) {
-          prev->next = entry->next;
-        } else {
-          data.head = entry->next;
-        }
-        if (data.tail == entry) {
-          data.tail = prev;
-        }
-        free(entry);
-        found = TRUE;
-        printf("Entry deleted successfully\n");
-        break;
-      }
-      prev = entry;
-      entry = entry->next;
-    }
-
-    if (!found) {
+    if (!ini_edit_utf8(filePath, section, key, "", TRUE, &found)) {
+      printf("Error: File %s does not exist or cannot be written\n", filePath);
+      g_cmd_rc = 1;
+    } else if (!found) {
       printf("Entry not found\n");
-      free_ini_data(&data);
-      return;
-    }
-
-    // 写入文件（使用UTF-8 BOM编码）
-    FILE *file = fopen(filePath, "wb");
-    if (file) {
-      // 写入UTF-8 BOM
-      unsigned char bom[] = {0xEF, 0xBB, 0xBF};
-      fwrite(bom, 1, 3, file);
-
-      // 按section分组写入（L7修复：相邻条目同section时跳过重复的节头）
-      char line[1024];
-      const char *last_section = NULL;
-      struct IniEntry *write_entry = data.head;
-      while (write_entry) {
-        if (write_entry->section[0] != '\0') {
-          if (!last_section || strcmp(last_section, write_entry->section) != 0) {
-            snprintf(line, sizeof(line), "[%s]\n", write_entry->section);
-            fwrite(line, 1, strlen(line), file);
-          }
-        } else {
-          snprintf(line, sizeof(line), "\n");
-          fwrite(line, 1, strlen(line), file);
-        }
-        last_section = write_entry->section;
-
-        if (write_entry->name[0] != '\0') {
-          snprintf(line, sizeof(line), "%s = %s\n", write_entry->name, write_entry->value);
-          fwrite(line, 1, strlen(line), file);
-        }
-        write_entry = write_entry->next;
-      }
-      if (fclose(file) == 0) {
-        printf("Configuration saved successfully\n");
-      } else {
-        printf("Error: Failed to save configuration\n");
-      }
     } else {
-      printf("Error: Unable to write to file %s\n", filePath);
+      printf("Entry deleted successfully\n");
+      printf("Configuration saved successfully\n");
     }
-
-    free_ini_data(&data);
   } else {
     printf("Error: Unknown action '%s'. Use get, set, or del\n", action);
+    g_cmd_rc = 1;
   }
 }
 
@@ -5133,6 +5699,8 @@ int cmd_process(int argc, char *argv[]) {
   char processName[MAX_PATH] = {0};
   char keyword[MAX_PATH] = {0};
   DWORD processId = 0;
+  BOOL hasPid = FALSE;
+  BOOL pidInvalid = FALSE;
 
   // Parameters for run action
   char workingFolder[MAX_PATH] = {0};
@@ -5149,14 +5717,37 @@ int cmd_process(int argc, char *argv[]) {
       strncpy(keyword, argv[i] + 10, MAX_PATH - 1);
       keyword[MAX_PATH - 1] = '\0';
     } else if (strncmp(argv[i], "--pid=", 6) == 0) {
-      processId = safe_strtoi(argv[i] + 6, 1, 2147483647, 0);
+      hasPid = TRUE;
+      // 严格校验：仅接受正整数，非法值直接报错（不再钳制为1）
+      const char *pidStr = argv[i] + 6;
+      if (!pidStr[0]) {
+        pidInvalid = TRUE;
+      } else {
+        char *end = NULL;
+        errno = 0;
+        unsigned long v = strtoul(pidStr, &end, 10);
+        if (errno != 0 || end == pidStr || *end != '\0' || v == 0 ||
+            v > 2147483647UL) {
+          pidInvalid = TRUE;
+        } else {
+          processId = (DWORD)v;
+        }
+      }
     } else if (strncmp(argv[i], "--workdir=", 10) == 0) {
       strncpy(workingFolder, argv[i] + 10, MAX_PATH - 1);
       workingFolder[MAX_PATH - 1] = '\0';
     } else if (strncmp(argv[i], "--exec=", 7) == 0) {
       strncpy(commandLine, argv[i] + 7, sizeof(commandLine) - 1);
       commandLine[sizeof(commandLine) - 1] = '\0';
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      return 1;
     }
+  }
+
+  if (hasPid && pidInvalid) {
+    printf("Error: invalid --pid, expected a positive integer\n");
+    return 1;
   }
 
   // Validate parameters
@@ -5168,7 +5759,7 @@ int cmd_process(int argc, char *argv[]) {
     }
 
     // Run the application with specified working folder
-    STARTUPINFO si;
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
 
     ZeroMemory(&si, sizeof(si));
@@ -5176,19 +5767,32 @@ int cmd_process(int argc, char *argv[]) {
 
     ZeroMemory(&pi, sizeof(pi));
 
+    WCHAR *commandLineW = u8_to_w(commandLine);
+    WCHAR *workDirW = workingFolder[0] ? u8_to_w(workingFolder) : NULL;
+    if (!commandLineW || (workingFolder[0] && !workDirW)) {
+      printf("Error: Failed to convert parameters to Unicode\n");
+      free(commandLineW);
+      free(workDirW);
+      return 1;
+    }
+
     // Start the application
     // H3修复：--workdir未指定时必须传NULL（空字符串是非法目录，导致启动必败）
-    if (CreateProcessA(NULL, commandLine, NULL, NULL, FALSE, 0, NULL,
-                       strlen(workingFolder) > 0 ? workingFolder : NULL, &si, &pi)) {
+    if (CreateProcessW(NULL, commandLineW, NULL, NULL, FALSE, 0, NULL,
+                       workDirW, &si, &pi)) {
       printf("Application '%s' started successfully in folder '%s'\n",
              commandLine, workingFolder);
       CloseHandle(pi.hProcess);
       CloseHandle(pi.hThread);
+      free(commandLineW);
+      free(workDirW);
       return 0;
     } else {
       printf("Error: Failed to start application '%s' in folder '%s'\n",
              commandLine, workingFolder);
       printf("Error code: %lu\n", GetLastError());
+      free(commandLineW);
+      free(workDirW);
       return 1;
     }
   } else if (strlen(processName) == 0 && strlen(keyword) == 0 && processId == 0) {
@@ -5201,10 +5805,24 @@ int cmd_process(int argc, char *argv[]) {
       HANDLE hProcess =
           OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, processId);
       if (hProcess != NULL) {
-        printf("Process with PID %lu exists\n", processId);
+        // OpenProcess 对已退出但仍被句柄引用的进程对象也可能成功，
+        // 需用退出码确认是否仍在运行（STILL_ACTIVE）
+        DWORD exitCode = 0;
+        BOOL gotExit = GetExitCodeProcess(hProcess, &exitCode);
         CloseHandle(hProcess);
+        if (gotExit && exitCode != STILL_ACTIVE) {
+          printf("Process with PID %lu does not exist\n", processId);
+          return 1;
+        }
+        printf("Process with PID %lu exists\n", processId);
         return 0; // Process exists
       } else {
+        DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+          // 进程存在但当前权限无法打开（如 SYSTEM 进程）
+          printf("Process with PID %lu exists (access denied)\n", processId);
+          return 0;
+        }
         printf("Process with PID %lu does not exist\n", processId);
         return 1; // Process does not exist
       }
@@ -5278,20 +5896,21 @@ int cmd_process(int argc, char *argv[]) {
   return 1;
 }
 
-// 通用进程查找函数
+// 通用进程查找函数（进程名按 UTF-8 传入，内部用 W API 比较以支持中文进程名）
 int find_process_by_name(const char *processName, DWORD *processId) {
-  PROCESSENTRY32 pe32;
+  PROCESSENTRY32W pe32;
   HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   int count = 0;
   DWORD firstProcessId = 0;
   BOOL foundFirst = FALSE;
+  WCHAR *nameW = u8_to_w(processName);
 
   if (hSnapshot != INVALID_HANDLE_VALUE) {
-    pe32.dwSize = sizeof(PROCESSENTRY32);
+    pe32.dwSize = sizeof(PROCESSENTRY32W);
 
-    if (Process32First(hSnapshot, &pe32)) {
+    if (Process32FirstW(hSnapshot, &pe32)) {
       do {
-        if (_stricmp(pe32.szExeFile, processName) == 0) {
+        if (nameW && _wcsicmp(pe32.szExeFile, nameW) == 0) {
           count++;
           // 记录第一个找到的进程ID
           if (!foundFirst) {
@@ -5299,10 +5918,12 @@ int find_process_by_name(const char *processName, DWORD *processId) {
             foundFirst = TRUE;
           }
         }
-      } while (Process32Next(hSnapshot, &pe32));
+      } while (Process32NextW(hSnapshot, &pe32));
     }
     CloseHandle(hSnapshot);
   }
+
+  free(nameW);
 
   // 如果提供了processId指针且至少找到了一个进程，返回第一个进程的ID
   if (processId != NULL && foundFirst) {
@@ -5315,28 +5936,31 @@ int find_process_by_name(const char *processName, DWORD *processId) {
 
 // 通过关键字模糊查找进程（子串匹配，大小写不敏感）
 int find_process_by_keyword(const char *keyword, DWORD *processId) {
-  PROCESSENTRY32 pe32;
+  PROCESSENTRY32W pe32;
   HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   int count = 0;
   DWORD firstProcessId = 0;
   BOOL foundFirst = FALSE;
+  WCHAR *keywordW = u8_to_w(keyword);
 
   if (hSnapshot != INVALID_HANDLE_VALUE) {
-    pe32.dwSize = sizeof(PROCESSENTRY32);
+    pe32.dwSize = sizeof(PROCESSENTRY32W);
 
-    if (Process32First(hSnapshot, &pe32)) {
+    if (Process32FirstW(hSnapshot, &pe32)) {
       do {
-        if (StrStrIA(pe32.szExeFile, keyword) != NULL) {
+        if (keywordW && StrStrIW(pe32.szExeFile, keywordW) != NULL) {
           count++;
           if (!foundFirst) {
             firstProcessId = pe32.th32ProcessID;
             foundFirst = TRUE;
           }
         }
-      } while (Process32Next(hSnapshot, &pe32));
+      } while (Process32NextW(hSnapshot, &pe32));
     }
     CloseHandle(hSnapshot);
   }
+
+  free(keywordW);
 
   if (processId != NULL && foundFirst) {
     *processId = firstProcessId;
@@ -5347,7 +5971,7 @@ int find_process_by_keyword(const char *keyword, DWORD *processId) {
 
 // 通过可执行文件名获取所有进程ID
 ProcessIdList *get_pids_by_exe_name(const char *exeName) {
-  PROCESSENTRY32 pe32;
+  PROCESSENTRY32W pe32;
   HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   ProcessIdList *pidList = (ProcessIdList *)malloc(sizeof(ProcessIdList));
 
@@ -5367,12 +5991,14 @@ ProcessIdList *get_pids_by_exe_name(const char *exeName) {
     return NULL;
   }
 
-  if (hSnapshot != INVALID_HANDLE_VALUE) {
-    pe32.dwSize = sizeof(PROCESSENTRY32);
+  WCHAR *exeNameW = u8_to_w(exeName);
 
-    if (Process32First(hSnapshot, &pe32)) {
+  if (hSnapshot != INVALID_HANDLE_VALUE) {
+    pe32.dwSize = sizeof(PROCESSENTRY32W);
+
+    if (Process32FirstW(hSnapshot, &pe32)) {
       do {
-        if (_stricmp(pe32.szExeFile, exeName) == 0) {
+        if (exeNameW && _wcsicmp(pe32.szExeFile, exeNameW) == 0) {
           // 如果需要扩展容量
           if (pidList->count >= pidList->capacity) {
             pidList->capacity *= 2;
@@ -5382,6 +6008,7 @@ ProcessIdList *get_pids_by_exe_name(const char *exeName) {
               // 内存重新分配失败，清理并返回NULL
               free(pidList->pids);
               free(pidList);
+              free(exeNameW);
               CloseHandle(hSnapshot);
               return NULL;
             }
@@ -5392,7 +6019,7 @@ ProcessIdList *get_pids_by_exe_name(const char *exeName) {
           pidList->pids[pidList->count] = pe32.th32ProcessID;
           pidList->count++;
         }
-      } while (Process32Next(hSnapshot, &pe32));
+      } while (Process32NextW(hSnapshot, &pe32));
     }
     CloseHandle(hSnapshot);
   } else {
@@ -5401,21 +6028,23 @@ ProcessIdList *get_pids_by_exe_name(const char *exeName) {
            GetLastError());
   }
 
+  free(exeNameW);
   return pidList;
 }
 
 // 通用进程终止函数
 BOOL kill_process_by_name(const char *processName) {
-  PROCESSENTRY32 pe32;
+  PROCESSENTRY32W pe32;
   HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   BOOL found = FALSE;
+  WCHAR *nameW = u8_to_w(processName);
 
   if (hSnapshot != INVALID_HANDLE_VALUE) {
-    pe32.dwSize = sizeof(PROCESSENTRY32);
+    pe32.dwSize = sizeof(PROCESSENTRY32W);
 
-    if (Process32First(hSnapshot, &pe32)) {
+    if (Process32FirstW(hSnapshot, &pe32)) {
       do {
-        if (_stricmp(pe32.szExeFile, processName) == 0) {
+        if (nameW && _wcsicmp(pe32.szExeFile, nameW) == 0) {
           // 找到匹配的进程，杀掉它
           HANDLE hProcess =
               OpenProcess(PROCESS_TERMINATE, FALSE, pe32.th32ProcessID);
@@ -5423,24 +6052,25 @@ BOOL kill_process_by_name(const char *processName) {
             if (TerminateProcess(hProcess, 0)) {
               printf("Process '%s' with PID %lu terminated successfully\n",
                      processName, pe32.th32ProcessID);
+              found = TRUE;
             } else {
               printf("Error: Unable to terminate process '%s' with PID %lu\n",
                      processName, pe32.th32ProcessID);
             }
             CloseHandle(hProcess);
-            found = TRUE;
           } else {
             printf("Error: Unable to open process '%s' with PID %lu\n",
                    processName, pe32.th32ProcessID);
           }
         }
-      } while (Process32Next(hSnapshot, &pe32));
+      } while (Process32NextW(hSnapshot, &pe32));
     }
     CloseHandle(hSnapshot);
   } else {
     printf("Error: Unable to create process snapshot\n");
   }
 
+  free(nameW);
   return found;
 }
 
@@ -5561,35 +6191,41 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK FloatingWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                  LPARAM lParam);
 
-// 检查进程是否运行的函数
+// 检查进程是否运行的函数（UTF-8 进程名，内部用 W API）
 BOOL is_process_running(const char *processName) {
-  PROCESSENTRY32 pe32;
+  PROCESSENTRY32W pe32;
   HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   BOOL found = FALSE;
+  WCHAR *nameW = u8_to_w(processName);
 
   if (hSnapshot != INVALID_HANDLE_VALUE) {
-    pe32.dwSize = sizeof(PROCESSENTRY32);
+    pe32.dwSize = sizeof(PROCESSENTRY32W);
 
-    if (Process32First(hSnapshot, &pe32)) {
+    if (Process32FirstW(hSnapshot, &pe32)) {
       do {
-        if (_stricmp(pe32.szExeFile, processName) == 0) {
+        if (nameW && _wcsicmp(pe32.szExeFile, nameW) == 0) {
           found = TRUE;
           break;
         }
-      } while (Process32Next(hSnapshot, &pe32));
+      } while (Process32NextW(hSnapshot, &pe32));
     }
     CloseHandle(hSnapshot);
   }
 
+  free(nameW);
   return found;
 }
 
 // 从exe文件提取图标
 HICON extract_icon_from_exe(const char *exePath) {
   HICON hIcon = NULL;
+  WCHAR *pathW = u8_to_w(exePath);
 
   // 首先尝试提取大图标
-  ExtractIconExA(exePath, 0, &hIcon, NULL, 1);
+  if (pathW) {
+    ExtractIconExW(pathW, 0, &hIcon, NULL, 1);
+    free(pathW);
+  }
 
   // 如果没有提取到图标，使用默认图标
   if (hIcon == NULL) {
@@ -5628,7 +6264,7 @@ void update_tray_icon(TrayIconData *trayData) {
            trayData->process_name);
 
   // 根据图标路径设置图标
-  if (strlen(trayData->icon_path) > 0 && PathFileExistsA(trayData->icon_path)) {
+  if (strlen(trayData->icon_path) > 0 && file_exists_u8(trayData->icon_path)) {
     // 如果指定了图标路径且文件存在，使用指定图标
     HICON hNewIcon = extract_icon_from_exe(trayData->icon_path);
     if (hNewIcon != NULL) {
@@ -5720,7 +6356,7 @@ BOOL create_tray_icon(TrayIconData *trayData, HINSTANCE hInstance,
   }
 
   // 设置初始图标
-  if (strlen(iconPath) > 0 && PathFileExistsA(iconPath)) {
+  if (strlen(iconPath) > 0 && file_exists_u8(iconPath)) {
     // 如果指定了图标路径且文件存在，使用指定图标
     trayData->hIcon = extract_icon_from_exe(iconPath);
     trayData->nid.hIcon = trayData->hIcon;
@@ -5838,17 +6474,8 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         // 执行对应的命令
         char *command = trayData->menu_commands[custom_menu_index].command;
         if (strlen(command) > 0) {
-          STARTUPINFO si = {0};
-          PROCESS_INFORMATION pi = {0};
-          si.cb = sizeof(si);
-
           // L10修复：检查CreateProcess结果，失败时打印错误
-          if (CreateProcess(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL,
-                            &si, &pi)) {
-            // 关闭进程和线程句柄
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-          } else {
+          if (!launch_shell_command_utf8(command, FALSE)) {
             printf("Error: Failed to execute menu command '%s' (error=%lu)\n",
                    command, GetLastError());
           }
@@ -5894,7 +6521,7 @@ LRESULT CALLBACK FloatingWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
     // 加载图标
     if (strlen(floatingData->icon_path) > 0 &&
-        PathFileExistsA(floatingData->icon_path)) {
+        file_exists_u8(floatingData->icon_path)) {
       floatingData->hIcon = extract_icon_from_exe(floatingData->icon_path);
     } else {
       floatingData->hIcon = LoadIcon(NULL, IDI_INFORMATION);
@@ -6014,17 +6641,8 @@ LRESULT CALLBACK FloatingWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         // 执行对应的命令
         char *command = floatingData->menu_commands[custom_menu_index].command;
         if (strlen(command) > 0) {
-          STARTUPINFO si = {0};
-          PROCESS_INFORMATION pi = {0};
-          si.cb = sizeof(si);
-
           // L10修复：检查CreateProcess结果，失败时打印错误
-          if (CreateProcess(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL,
-                            &si, &pi)) {
-            // 关闭进程和线程句柄
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-          } else {
+          if (!launch_shell_command_utf8(command, FALSE)) {
             printf("Error: Failed to execute menu command '%s' (error=%lu)\n",
                    command, GetLastError());
           }
@@ -6131,10 +6749,16 @@ void cmd_tray(int argc, char *argv[]) {
       // 保留对--icon参数的支持以保持向后兼容性
       strncpy(icon_path, argv[i] + 7, MAX_PATH - 1);
       icon_path[MAX_PATH - 1] = '\0';
+    } else if (strncmp(argv[i], "--menu=", 7) == 0) {
+      // 由 parse_menu_args 统一解析
     } else if (argv[i][0] != '-') {
       // 如果参数不是以-开头，则认为是图标路径
       strncpy(icon_path, argv[i], MAX_PATH - 1);
       icon_path[MAX_PATH - 1] = '\0';
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      g_cmd_rc = 1;
+      return;
     }
   }
 
@@ -6175,6 +6799,11 @@ void cmd_tray(int argc, char *argv[]) {
                         icon_path, menu_commands, menu_command_count)) {
     printf("Error: Failed to create system tray icon\n");
     CoUninitialize();
+    // 失败路径同样释放菜单命令内存
+    if (menu_commands) {
+      free(menu_commands);
+    }
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6344,11 +6973,17 @@ void cmd_floating(int argc, char *argv[]) {
   ParamContext *context = create_param_context(param_defs, 5);
   if (!context) {
     printf("Error: Failed to create parameter context\n");
+    g_cmd_rc = 1;
     return;
   }
 
   // 解析参数
   parse_parameters(context, argc, argv, 2);
+  if (context->parse_error) {
+    free_param_context(context);
+    g_cmd_rc = 1;
+    return;
+  }
 
   // 获取参数值，使用默认值
   char process_name[MAX_PATH] = "python.exe"; // default process name
@@ -6450,6 +7085,7 @@ void cmd_floating(int argc, char *argv[]) {
     if (menu_commands) {
       free(menu_commands);
     }
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6494,6 +7130,7 @@ ParamContext *create_param_context(ParamDefinition *param_defs, int count) {
   }
 
   context->param_count = count;
+  context->parse_error = FALSE;
 
   // 复制参数定义
   for (int i = 0; i < count; i++) {
@@ -6523,18 +7160,32 @@ BOOL parse_parameters(ParamContext *context, int argc, char *argv[],
         char *param_value = equals_pos + 1;
 
         // 查找对应的参数定义
+        BOOL matched = FALSE;
         for (int j = 0; j < context->param_count; j++) {
           if (strcmp(context->params[j].name, param_name) == 0) {
-            // 分配内存并复制参数值
+            // 分配内存并复制参数值（重复参数释放旧值）
+            free(context->params[j].value);
             context->params[j].value = _strdup(param_value);
             context->params[j].has_been_set = TRUE;
+            matched = TRUE;
             break;
           }
         }
 
         // 恢复=符号（可选，但为了不破坏原始参数）
         *equals_pos = '=';
+
+        if (!matched) {
+          printf("Error: unknown argument: %s\n", argv[i]);
+          context->parse_error = TRUE;
+        }
+      } else {
+        printf("Error: unknown argument: %s\n", argv[i]);
+        context->parse_error = TRUE;
       }
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      context->parse_error = TRUE;
     }
   }
 
@@ -6641,16 +7292,22 @@ void cmd_ipc(int argc, char *argv[]) {
       printf("  spcmd ipc --host=127.0.0.1 --port=9999 --value=hello\n");
       printf("  spcmd ipc --host=192.168.1.100 --port=8080 --value=test\n");
       return;
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      g_cmd_rc = 1;
+      return;
     }
   }
 
   // 检查必需参数
   if (port <= 0) {
     printf("Error: --port is required\n");
+    g_cmd_rc = 1;
     return;
   }
   if (value == NULL || strlen(value) == 0) {
     printf("Error: --value is required\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6658,6 +7315,7 @@ void cmd_ipc(int argc, char *argv[]) {
   WSADATA wsaData;
   if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
     printf("Error: Failed to initialize Winsock\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6666,6 +7324,7 @@ void cmd_ipc(int argc, char *argv[]) {
   if (sock == INVALID_SOCKET) {
     printf("Error: Failed to create socket\n");
     WSACleanup();
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6679,6 +7338,7 @@ void cmd_ipc(int argc, char *argv[]) {
     printf("Error: Invalid IP address: %s\n", host);
     closesocket(sock);
     WSACleanup();
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6686,12 +7346,14 @@ void cmd_ipc(int argc, char *argv[]) {
     printf("Error: Cannot connect to %s:%d, error: %d\n", host, port, WSAGetLastError());
     closesocket(sock);
     WSACleanup();
+    g_cmd_rc = 1;
     return;
   }
 
   // 发送数据
   if (send(sock, value, strlen(value), 0) == SOCKET_ERROR) {
     printf("Error: Failed to send data, error: %d\n", WSAGetLastError());
+    g_cmd_rc = 1;
   } else {
     printf("Message sent to %s:%d: %s\n", host, port, value);
   }
@@ -6719,6 +7381,10 @@ void cmd_timesync(int argc, char *argv[]) {
       printf("  spcmd timesync --server=time.windows.com\n");
       printf("  spcmd timesync --server=192.168.1.1\n");
       return;
+    } else {
+      printf("Error: unknown argument: %s\n", argv[i]);
+      g_cmd_rc = 1;
+      return;
     }
   }
 
@@ -6728,6 +7394,7 @@ void cmd_timesync(int argc, char *argv[]) {
   SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (sock == INVALID_SOCKET) {
     printf("Error: Failed to create socket\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6740,6 +7407,7 @@ void cmd_timesync(int argc, char *argv[]) {
   if (!host) {
     printf("Error: Cannot resolve server address: %s\n", serverIP);
     closesocket(sock);
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6760,6 +7428,7 @@ void cmd_timesync(int argc, char *argv[]) {
   if (sendResult == SOCKET_ERROR) {
     printf("Error: Failed to send NTP request\n");
     closesocket(sock);
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6773,11 +7442,13 @@ void cmd_timesync(int argc, char *argv[]) {
 
   if (recvResult == SOCKET_ERROR) {
     printf("Error: No response from NTP server (timeout or error)\n");
+    g_cmd_rc = 1;
     return;
   }
 
   if (recvResult < 48) {
     printf("Error: Invalid NTP response\n");
+    g_cmd_rc = 1;
     return;
   }
 
@@ -6826,10 +7497,12 @@ void cmd_timesync(int argc, char *argv[]) {
         printf("\nTime synchronized successfully!\n");
       } else {
         printf("\nError: Failed to set system time (error=%lu)\n", GetLastError());
+        g_cmd_rc = 1;
       }
     }
   } else {
     printf("Error: Failed to parse NTP response\n");
+    g_cmd_rc = 1;
   }
 }
 
@@ -6848,13 +7521,58 @@ void cmd_getenv(int argc, char *argv[]) {
     return;
   }
 
-  const char *var_name = argv[2];
-  char *var_value = getenv(var_name);
-  if (var_value) {
-    printf("%s\n", var_value);
-  } else {
-    printf("Error: Environment variable '%s' not found\n", var_name);
+  if (argc > 3) {
+    printf("Error: unknown argument: %s\n", argv[3]);
+    g_cmd_rc = 1;
+    return;
   }
+
+  const char *var_name = argv[2];
+  // 使用宽字符 API 读取环境变量，再转 UTF-8 输出，避免中文/Unicode 值乱码
+  WCHAR *wname = u8_to_w(var_name);
+  if (!wname) {
+    printf("Error: Failed to convert variable name\n");
+    g_cmd_rc = 1;
+    return;
+  }
+  SetLastError(ERROR_SUCCESS);
+  DWORD needed = GetEnvironmentVariableW(wname, NULL, 0);
+  DWORD err = GetLastError();
+  if (needed == 0) {
+    free(wname);
+    if (err == ERROR_ENVVAR_NOT_FOUND) {
+      printf("Error: Environment variable '%s' not found\n", var_name);
+      g_cmd_rc = 1;
+    } else {
+      // 变量存在但值为空
+      printf("\n");
+    }
+    return;
+  }
+  WCHAR *wvalue = (WCHAR *)malloc(needed * sizeof(WCHAR));
+  if (!wvalue) {
+    free(wname);
+    printf("Error: Memory allocation failed\n");
+    g_cmd_rc = 1;
+    return;
+  }
+  DWORD got = GetEnvironmentVariableW(wname, wvalue, needed);
+  free(wname);
+  if (got == 0 && GetLastError() != ERROR_SUCCESS) {
+    free(wvalue);
+    printf("Error: Environment variable '%s' not found\n", var_name);
+    g_cmd_rc = 1;
+    return;
+  }
+  char *var_value = w_to_u8(wvalue);
+  free(wvalue);
+  if (!var_value) {
+    printf("Error: Failed to convert environment variable value\n");
+    g_cmd_rc = 1;
+    return;
+  }
+  printf("%s\n", var_value);
+  free(var_value);
 }
 
 //==============================================================================
@@ -6868,6 +7586,11 @@ int cmd_get_hwnd_by_exe(int argc, char *argv[]) {
     printf("Examples:\n");
     printf("  spcmd get_hwnd_by_exe notepad.exe\n");
     return 0;
+  }
+
+  if (argc > 3) {
+    printf("Error: unknown argument: %s\n", argv[3]);
+    return 1;
   }
 
   const char *exeName = argv[2];
