@@ -72,8 +72,8 @@
 // 常量定义
 //==============================================================================
 // 开机自启目录 GUID (Windows Vista+)
-static const GUID FOLDERID_CommonStartup = {0xB97D20BB, 0xF46A, 0x4C97, {0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0xEC, 0xC3}};
-static const GUID FOLDERID_Startup = {0xB97D20BB, 0xF46A, 0x4C97, {0xBA, 0x10, 0x5E, 0x36, 0x08, 0x42, 0xEC, 0xC3}};
+static const GUID FOLDERID_CommonStartup = {0x82A5EA35, 0xD9CD, 0x47C5, {0x96, 0x29, 0xE1, 0x5D, 0x2F, 0x71, 0x4E, 0x6E}};
+static const GUID FOLDERID_Startup = {0xB97D20BB, 0xF46A, 0x4C97, {0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54}};
 
 //==============================================================================
 // 结构体定义
@@ -1004,6 +1004,13 @@ void cmd_shortcut(int argc, char *argv[]) {
   SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
 }
 
+// 检查启动目录中是否存在同名自启项
+static BOOL autorun_entry_exists(const char *path) {
+  DWORD attr = GetFileAttributesA(path);
+  return (attr != INVALID_FILE_ATTRIBUTES) &&
+         !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 void cmd_autorun(int argc, char *argv[]) {
 
   // L12修复：支持--h/--help
@@ -1072,87 +1079,100 @@ void cmd_autorun(int argc, char *argv[]) {
   char finalName[MAX_PATH];
   snprintf(finalName, MAX_PATH, "%s.lnk", entryName);
 
-  // 根据权限选择开机自启目录（兼容XP/Vista/7/10/11）
-  char startupPath[MAX_PATH];
-  BOOL useSystemStartup = IsRunAsAdmin();
+  // 两边都检查：系统级与用户级开机自启目录（兼容XP/Vista/7/10/11）
+  char systemStartupDir[MAX_PATH] = {0};
+  char userStartupDir[MAX_PATH] = {0};
+  BOOL hasSystemDir = GetStartupPath(TRUE, systemStartupDir, MAX_PATH);
+  BOOL hasUserDir = GetStartupPath(FALSE, userStartupDir, MAX_PATH);
 
-  if (useSystemStartup) {
-    // 管理员权限：使用系统开机自启目录
-    if (!GetStartupPath(TRUE, startupPath, MAX_PATH)) {
-      printf("无法获取系统开机自启目录，回退到用户开机自启\n");
-      useSystemStartup = FALSE;
-    }
+  if (!hasSystemDir && !hasUserDir) {
+    printf("Error: Unable to get startup directory\n");
+    return;
   }
 
-  // 非管理员权限或获取系统目录失败：使用用户开机自启目录
-  if (!useSystemStartup) {
-    if (!GetStartupPath(FALSE, startupPath, MAX_PATH)) {
-      printf("Error: Unable to get startup directory\n");
-      return;
-    }
+  char systemShortcut[MAX_PATH] = {0};
+  char userShortcut[MAX_PATH] = {0};
+  if (hasSystemDir) {
+    snprintf(systemShortcut, MAX_PATH, "%s\\%s", systemStartupDir, finalName);
+  }
+  if (hasUserDir) {
+    snprintf(userShortcut, MAX_PATH, "%s\\%s", userStartupDir, finalName);
   }
 
-  // Construct shortcut full path
-  char shortcutPath[MAX_PATH];
-  snprintf(shortcutPath, MAX_PATH, "%s\\%s", startupPath, finalName);
+  BOOL systemExists = hasSystemDir && autorun_entry_exists(systemShortcut);
+  BOOL userExists = hasUserDir && autorun_entry_exists(userShortcut);
+
+  // 两边都存在同名项：去重，只保留系统级
+  if (systemExists && userExists) {
+    if (DeleteFileA(userShortcut)) {
+      printf("Duplicate autorun entry removed from user startup directory "
+             "(keeping system entry): %s\n", entryName);
+      userExists = FALSE;
+    } else {
+      printf("Warning: Unable to remove duplicate user autorun entry: %s "
+             "(Error code: %lu)\n", userShortcut, GetLastError());
+    }
+  }
 
   if (removeEntry) {
-    // Remove autorun entry (shortcut)
+    // Remove autorun entry from both startup directories if present
     BOOL removed = FALSE;
+    DWORD lastError = ERROR_FILE_NOT_FOUND;
 
-    // Try to remove from the primary location
-    if (DeleteFileA(shortcutPath)) {
-      printf("Autorun entry removed: %s\n", entryName);
-      if (useSystemStartup) {
+    if (systemExists) {
+      if (DeleteFileA(systemShortcut)) {
+        printf("Autorun entry removed: %s\n", entryName);
         printf("From system startup directory\n");
+        removed = TRUE;
       } else {
-        printf("From user startup directory\n");
+        lastError = GetLastError();
       }
-      removed = TRUE;
     }
-
-    // If not removed from primary location, try the other location
-    if (!removed) {
-      char alternativePath[MAX_PATH];
-      if (useSystemStartup) {
-        // Try user startup directory
-        char userStartupPath[MAX_PATH];
-        if (GetStartupPath(FALSE, userStartupPath, MAX_PATH)) {
-          snprintf(alternativePath, MAX_PATH, "%s\\%s", userStartupPath,
-                   finalName);
-          if (DeleteFileA(alternativePath)) {
-            printf("Autorun entry removed: %s\n", entryName);
-            printf("From user startup directory\n");
-            removed = TRUE;
-          }
-        }
+    if (userExists) {
+      if (DeleteFileA(userShortcut)) {
+        printf("Autorun entry removed: %s\n", entryName);
+        printf("From user startup directory\n");
+        removed = TRUE;
       } else {
-        // Try system startup directory
-        char systemStartupPath[MAX_PATH];
-        if (GetStartupPath(TRUE, systemStartupPath, MAX_PATH)) {
-          snprintf(alternativePath, MAX_PATH, "%s\\%s", systemStartupPath,
-                   finalName);
-          if (DeleteFileA(alternativePath)) {
-            printf("Autorun entry removed: %s\n", entryName);
-            printf("From system startup directory\n");
-            removed = TRUE;
-          }
-        }
+        lastError = GetLastError();
       }
     }
 
     // If still not removed, report error
     if (!removed) {
-      DWORD error = GetLastError();
-      if (error == ERROR_FILE_NOT_FOUND) {
+      if (lastError == ERROR_FILE_NOT_FOUND) {
         printf("Autorun entry not found: %s\n", entryName);
       } else {
         printf("Error: Unable to remove autorun entry: %s (Error code: %lu)\n",
-               entryName, error);
+               entryName, lastError);
       }
     }
   } else {
     // Add or update autorun entry (create shortcut)
+    BOOL isAdmin = IsRunAsAdmin();
+
+    // 非管理员无法写入系统级：若系统级已有同名项则保留系统级，
+    // 不再在用户级创建重复项
+    if (!isAdmin && systemExists) {
+      printf("Autorun entry already exists in system startup directory, "
+             "keeping system entry: %s\n", entryName);
+      return;
+    }
+
+    // 根据权限选择开机自启目录：管理员优先系统级
+    BOOL useSystemStartup = FALSE;
+    char shortcutPath[MAX_PATH] = {0};
+
+    if (isAdmin && hasSystemDir) {
+      useSystemStartup = TRUE;
+      snprintf(shortcutPath, MAX_PATH, "%s", systemShortcut);
+    } else {
+      if (!hasUserDir) {
+        printf("Error: Unable to get startup directory\n");
+        return;
+      }
+      snprintf(shortcutPath, MAX_PATH, "%s", userShortcut);
+    }
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
@@ -1213,6 +1233,17 @@ void cmd_autorun(int argc, char *argv[]) {
           printf("Shortcut created: %s\n", shortcutPath);
           if (useSystemStartup) {
             printf("In system startup directory\n");
+            // 写入系统级后，删除用户级同名重复项，只保留系统级
+            if (userExists && hasUserDir) {
+              if (DeleteFileA(userShortcut)) {
+                printf("Duplicate autorun entry removed from user startup "
+                       "directory (keeping system entry)\n");
+              } else {
+                printf("Warning: Unable to remove duplicate user autorun "
+                       "entry: %s (Error code: %lu)\n",
+                       userShortcut, GetLastError());
+              }
+            }
           } else {
             printf("In user startup directory\n");
           }
@@ -1224,32 +1255,28 @@ void cmd_autorun(int argc, char *argv[]) {
           // If failed to save to system startup directory, try user startup
           // directory
           if (useSystemStartup) {
-            printf("Unable to save to system startup directory, trying user "
-                   "startup directory...\n");
-
-            // Get user startup directory
-            char userStartupPath[MAX_PATH];
-            if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_STARTUP, NULL,
-                                           SHGFP_TYPE_CURRENT,
-                                           userStartupPath))) {
-              // Construct new shortcut path
-              char userShortcutPath[MAX_PATH];
-              snprintf(userShortcutPath, MAX_PATH, "%s\\%s", userStartupPath,
-                       finalName);
+            if (systemExists) {
+              // 系统级已存在时不能用用户级覆盖，避免出现重复项
+              printf("Error: Unable to update system autorun entry: %s\n",
+                     shortcutPath);
+            } else if (hasUserDir) {
+              printf("Unable to save to system startup directory, trying user "
+                     "startup directory...\n");
 
               // Try to save to user startup directory
               // High #4修复：正确转换ANSI字符串为Unicode
               WCHAR wszUserShortcut[MAX_PATH];
-              int wideLen = MultiByteToWideChar(CP_UTF8, 0, userShortcutPath, -1, 
+              int wideLen = MultiByteToWideChar(CP_UTF8, 0, userShortcut, -1,
                                                 wszUserShortcut, MAX_PATH);
               if (wideLen == 0) {
-                printf("Error: Failed to convert path to Unicode (error=%lu)\n", GetLastError());
+                printf("Error: Failed to convert path to Unicode (error=%lu)\n",
+                       GetLastError());
               } else {
                 hres = IPersistFile_Save(pPersistFile, wszUserShortcut, TRUE);
 
                 if (SUCCEEDED(hres)) {
                   printf("Autorun entry added/updated: %s\n", entryName);
-                  printf("Shortcut created: %s\n", userShortcutPath);
+                  printf("Shortcut created: %s\n", userShortcut);
                   printf("In user startup directory\n");
 
                   if (strlen(arguments) > 0) {
@@ -1257,11 +1284,11 @@ void cmd_autorun(int argc, char *argv[]) {
                   }
                 } else {
                   printf("Error: Unable to save shortcut to %s\n",
-                         userShortcutPath);
+                         userShortcut);
                 }
               }
             } else {
-              printf("Error: Unable to get user startup directory\n");
+              printf("Error: Unable to save shortcut to %s\n", shortcutPath);
             }
           } else {
             printf("Error: Unable to save shortcut to %s\n", shortcutPath);
