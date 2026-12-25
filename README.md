@@ -4,7 +4,7 @@ SPCMD是一个功能强大的Windows系统命令行工具，提供了多种系�
 
 ## 版本
 
-**当前版本: 7.9.0.0**
+**当前版本: 7.9.1.0**
 
 ## 功能特性
 
@@ -607,6 +607,24 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ## 更新日志
+
+### v7.9.1.0 (2026-12-26)
+- **Bug修复**
+  - config：`set`/`del` 改为按行编辑，保留注释、空行、无法解析的行、原始换行风格与 BOM；修复写入重复 BOM 导致 `get` 解析失败
+  - autorun/shortcut：规范化 `.lnk` 后缀，避免出现 `.lnk.lnk`；`autorun --remove` 支持仅凭 `--name` 移除
+  - task：实现 `--remove` 删除任务；严格校验 `--trigger`、`--starttime`（HH:MM/H:MM）与 `--startdate`（合法日历日期）
+  - process：`check` 使用 `GetExitCodeProcess` 区分已退出 PID（仍被句柄引用时不再误报存在）；严格解析 `--pid`；`run` 支持 Unicode 路径；`kill` 失败不再误报成功
+  - getenv：改用宽字符 API 读取并转 UTF-8 输出，修复 Unicode 环境变量值乱码
+  - window/qboxtop：`--onclick`/`--program` 支持 `.bat`/`.cmd`（经 `cmd.exe /d /s /c` 执行）；`--fontsize` 默认值修正为文档约定的 18
+  - screenshot：修复 BitBlt 失败路径位图句柄泄漏；Base64 保存与临时文件创建失败补齐退出码
+  - tray/floating：修复创建失败路径内存泄漏；`floating` 补齐失败退出码
+- **Unicode 与路径**
+  - shortcut/autorun/restart/process/截图/托盘图标/系统变量目录解析统一使用宽字符 API（`IShellLinkW`、`CreateProcessW`、`PROCESSENTRY32W`、`STBIW_WINDOWS_UTF8` 等），修复中文与含空格路径失败
+  - 系统变量 `[%folder.*%]` 解析修复未初始化路径问题
+- **CLI 健壮性**
+  - 各命令拒绝未知参数，拼写错误不再被静默忽略或意外触发 UAC/常驻窗口
+  - 各命令统一通过 `g_cmd_rc` 返回失败退出码；autorun/task 等校验失败返回 1
+  - shortcut/autorun 名称校验拒绝路径分隔符、冒号与 `.`/`..`，防止路径穿越
 
 ### v7.9.0.0 (2026-12-24)
 - **新功能**
